@@ -60,10 +60,17 @@ internal class BellRepository(
         alarms.cancel(id, bell.revision)
     }
 
-    // Consume each delivery at most once. Playback runs after releasing the lock.
+    private suspend fun current(id: Long, revision: Long): BellEntity? =
+        dao.find(id)?.takeIf { it.isEnabled && it.revision == revision }
+
+    // Wait for a registration in progress before deciding whether to start the service.
+    suspend fun isCurrent(id: Long, revision: Long): Boolean = changes.withLock {
+        current(id, revision) != null
+    }
+
+    // Recheck inside the mutation lock. A queued delivery may have been edited or cancelled.
     suspend fun consume(id: Long, revision: Long): Boolean = change {
-        val bell = dao.find(id) ?: return@change false
-        if (!bell.isEnabled || bell.revision != revision) return@change false
+        val bell = current(id, revision) ?: return@change false
         if (bell.daysMask == 0) disable(bell) else register(bell)
         true
     }

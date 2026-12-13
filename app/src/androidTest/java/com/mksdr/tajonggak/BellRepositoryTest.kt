@@ -1,5 +1,9 @@
 package com.mksdr.tajonggak
 
+import android.content.ComponentName
+import android.content.ContextWrapper
+import android.content.Intent
+import androidx.core.net.toUri
 import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -105,6 +109,57 @@ class BellRepositoryTest {
         reopen()
         assertFalse(repository.consume(id, latest))
         assertNull(db.bells().find(id))
+        assertTrue(alarms.active.isEmpty())
+    }
+
+    @Test
+    fun rejectedStartRetriesTheSameOneTimeDeliveryWithoutConsumingIt() = runBlocking {
+        val id = repository.add("한 번", 8, 0, emptySet()).id
+        val initial = checkNotNull(db.bells().find(id))
+        val incoming = Intent().setData("bell://${context.packageName}/$id/${initial.revision}".toUri())
+        val requests = mutableListOf<Intent>()
+        val serviceContext = object : ContextWrapper(context) {
+            override fun startForegroundService(service: Intent): ComponentName? {
+                requests += service
+                if (requests.size == 1) throw IllegalStateException("Temporarily unavailable")
+                return service.component
+            }
+        }
+        now = now.plusMinutes(1)
+        BellReceiver().handOff(serviceContext, incoming, repository)
+        assertEquals(2, requests.size)
+        requests.forEach {
+            assertEquals(BellPlaybackService::class.java.name, it.component?.className)
+            assertEquals(incoming.data, it.data)
+        }
+        reopen()
+        assertEquals(initial, db.bells().find(id))
+        val delivery = checkNotNull(requests.last().deliveryFor(context.packageName))
+        assertTrue(repository.consume(delivery.id, delivery.revision))
+        assertFalse(repository.consume(delivery.id, delivery.revision))
+    }
+
+    @Test
+    fun queuedRepeatDoesNotAdvanceBeforeServiceAcceptanceAndCanBeCancelled() = runBlocking {
+        val id = repository.add("월요일", 8, 0, setOf(DayOfWeek.MONDAY)).id
+        val initial = checkNotNull(db.bells().find(id))
+        val incoming = Intent().setData("bell://${context.packageName}/$id/${initial.revision}".toUri())
+        val requests = mutableListOf<Intent>()
+        val serviceContext = object : ContextWrapper(context) {
+            override fun startForegroundService(service: Intent): ComponentName? {
+                requests += service
+                return service.component
+            }
+        }
+        now = now.plusMinutes(1)
+        val receiver = BellReceiver()
+        receiver.handOff(serviceContext, incoming, repository)
+        assertEquals(initial, db.bells().find(id))
+        val delivery = checkNotNull(requests.single().deliveryFor(context.packageName))
+        repository.setEnabled(id, false)
+        assertFalse(repository.consume(delivery.id, delivery.revision))
+        receiver.handOff(serviceContext, incoming, repository)
+        assertEquals(1, requests.size)
         assertTrue(alarms.active.isEmpty())
     }
 

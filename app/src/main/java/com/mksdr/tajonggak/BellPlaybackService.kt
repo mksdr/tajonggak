@@ -40,8 +40,14 @@ class BellPlaybackService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         scope.launch {
             try {
-                // Deliver simultaneous bells in order without overlapping players.
-                playback.withLock { withContext(Dispatchers.IO) { playBell() } }
+                // Accept deliveries in order, after startForeground has succeeded.
+                playback.withLock {
+                    val (id, revision) = intent?.deliveryFor(packageName) ?: return@withLock
+                    val repository = (application as BellApplication).repository
+                    if (repository.consume(id, revision)) {
+                        withContext(Dispatchers.IO) { playBell() }
+                    }
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -50,7 +56,7 @@ class BellPlaybackService : Service() {
                 stopSelf(startId)
             }
         }
-        return START_NOT_STICKY
+        return START_REDELIVER_INTENT
     }
 
     override fun onBind(intent: Intent?) = null
