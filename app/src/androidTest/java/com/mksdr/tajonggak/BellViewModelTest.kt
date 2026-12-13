@@ -19,6 +19,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -40,11 +41,16 @@ class BellViewModelTest {
         }
     }
 
-    private fun withViewModel(test: suspend BellViewModel.() -> Unit) = runBlocking {
+    private fun withViewModel(
+        alarms: AlarmScheduler = denied,
+        prepare: suspend (BellRepository) -> Unit = {},
+        test: suspend BellViewModel.() -> Unit
+    ) = runBlocking {
         try {
             withTimeout(15_000) {
                 withContext(Dispatchers.Main) {
-                    val repository = BellRepository(db.bells(), denied)
+                    val repository = BellRepository(db.bells(), alarms)
+                    prepare(repository)
                     val model = BellViewModel(app, SavedStateHandle(), repository)
                     try {
                         model.test()
@@ -71,7 +77,7 @@ class BellViewModelTest {
         delete(id)
         finishActions()
         assertNull(db.bells().find(id))
-        assertNull(pendingId.value)
+        assertTrue(pendingIds.value.isEmpty())
     }
 
     @Test
@@ -84,7 +90,7 @@ class BellViewModelTest {
         val row = checkNotNull(db.bells().find(id))
         assertFalse(row.isEnabled)
         assertFalse(row.scheduleFailed)
-        assertNull(pendingId.value)
+        assertTrue(pendingIds.value.isEmpty())
     }
 
     @Test
@@ -93,10 +99,48 @@ class BellViewModelTest {
         add("아침", 8, 0, emptySet())
         val id = attempted.await()
         finishActions()
-        assertEquals(id, pendingId.value)
+        assertEquals(listOf(id), pendingIds.value.toList())
         setEnabled(other, false)
         delete(other)
         finishActions()
-        assertEquals(id, pendingId.value)
+        assertEquals(listOf(id), pendingIds.value.toList())
+    }
+
+    @Test
+    fun startupPromptsForRevokedAccessAndRestoresOnlyAffectedBells() {
+        var access = true
+        val alarms = object : AlarmScheduler {
+            override fun canSchedule() = access
+            override fun schedule(id: Long, revision: Long, triggerAtMillis: Long) = access
+            override fun cancel(id: Long, revision: Long) = Unit
+        }
+        val affected = mutableListOf<Long>()
+        var intentionallyDisabled = 0L
+        withViewModel(alarms, prepare = { repository ->
+            affected += repository.add("아침", 8, 0, emptySet()).id
+            affected += repository.add("점심", 12, 0, emptySet()).id
+            intentionallyDisabled = repository.add("저녁", 18, 0, emptySet()).id
+            repository.setEnabled(intentionallyDisabled, false)
+            access = false
+        }) {
+            finishActions()
+            assertEquals(affected.toSet(), pendingIds.value.toSet())
+            for (id in affected) {
+                val bell = checkNotNull(db.bells().find(id))
+                assertFalse(bell.isEnabled)
+                assertTrue(bell.scheduleFailed)
+            }
+
+            access = true
+            onSettingsResult()
+            finishActions()
+            assertTrue(pendingIds.value.isEmpty())
+            for (id in affected) {
+                val bell = checkNotNull(db.bells().find(id))
+                assertTrue(bell.isEnabled)
+                assertFalse(bell.scheduleFailed)
+            }
+            assertFalse(checkNotNull(db.bells().find(intentionallyDisabled)).isEnabled)
+        }
     }
 }

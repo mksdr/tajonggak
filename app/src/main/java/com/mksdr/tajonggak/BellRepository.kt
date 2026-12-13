@@ -89,25 +89,25 @@ internal class BellRepository(
     // Called on screen entry only. A cold-start broadcast must consume its own revision first.
     suspend fun reconcile() = change {
         val currentTime = now().toInstant().toEpochMilli()
-        for (bell in dao.enabled()) {
+        dao.enabled().mapNotNull { bell ->
             val trigger = checkNotNull(bell.triggerAtMillis)
-            when {
+            val reconciled = when {
                 !alarms.canSchedule() -> disable(bell, failed = true)
                 trigger > currentTime -> rearm(bell, trigger)
                 // Leave the current occurrence available to the service during the delivery window.
                 currentTime - trigger >= DELIVERY_WINDOW_MILLIS -> advance(bell)
+                else -> bell
             }
+            reconciled.id.takeIf { reconciled.scheduleFailed && !alarms.canSchedule() }
         }
     }
 
     // Reuse the stored occurrence so that a second request replaces the same PendingIntent.
-    private suspend fun rearm(bell: BellEntity, trigger: Long) {
-        if (!alarms.schedule(bell.id, bell.revision, trigger)) disable(bell, failed = true)
-    }
+    private suspend fun rearm(bell: BellEntity, trigger: Long): BellEntity =
+        if (alarms.schedule(bell.id, bell.revision, trigger)) bell else disable(bell, failed = true)
 
-    private suspend fun advance(bell: BellEntity) {
+    private suspend fun advance(bell: BellEntity): BellEntity =
         if (bell.daysMask == 0) disable(bell) else register(bell)
-    }
 
     private suspend fun register(bell: BellEntity): BellEntity {
         val trigger = bell.toItem().nextTrigger(now()).toInstant().toEpochMilli()

@@ -28,10 +28,10 @@ class MainActivity : ComponentActivity() {
         setContent {
             타종각Theme {
                 val bells by viewModel.bells.collectAsStateWithLifecycle(initialValue = emptyList())
-                val pendingId by viewModel.pendingId.collectAsStateWithLifecycle()
+                val pendingIds by viewModel.pendingIds.collectAsStateWithLifecycle()
                 BellScreen(
                     bells = bells,
-                    needsAccess = pendingId != null,
+                    needsAccess = pendingIds.isNotEmpty(),
                     onAdd = viewModel::add,
                     onToggle = viewModel::setEnabled,
                     onDelete = viewModel::delete,
