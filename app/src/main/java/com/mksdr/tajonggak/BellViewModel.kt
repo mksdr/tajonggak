@@ -2,53 +2,50 @@ package com.mksdr.tajonggak
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.viewModelScope
 import java.time.DayOfWeek
-import kotlin.random.Random
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
-class BellViewModel(application: Application) : AndroidViewModel(application) {
-    private val scheduler = BellScheduler(application)
-    val bells = BellRepository.bells
+class BellViewModel(application: Application, private val state: SavedStateHandle) :
+    AndroidViewModel(application) {
+    private val repository = (application as BellApplication).repository
+    val bells = repository.bells
+    val pendingId = state.getStateFlow<Long?>("pendingId", null)
 
-    private val _needsAccess = MutableStateFlow(false)
-    val needsAccess = _needsAccess.asStateFlow()
-    private var pendingId: Long? = null
+    init {
+        viewModelScope.launch { repository.reconcile() }
+    }
 
     fun add(name: String, hour: Int, minute: Int, days: Set<DayOfWeek>) {
-        val bell = BellItem(Random.nextLong(), name.trim(), hour, minute, days.toSet(), false)
-        BellRepository.save(bell)
-        setEnabled(bell.id, true)
+        viewModelScope.launch {
+            checkAccess(repository.add(name, hour, minute, days))
+        }
     }
 
     fun delete(id: Long) {
-        scheduler.cancel(id)
-        BellRepository.delete(id)
-        if (pendingId == id) dismissAccess()
+        if (pendingId.value == id) dismissAccess()
+        viewModelScope.launch { repository.delete(id) }
     }
 
     fun setEnabled(id: Long, enabled: Boolean) {
-        val bell = BellRepository.find(id) ?: return
-        if (!enabled) {
-            scheduler.cancel(id)
-            if (pendingId == id) dismissAccess()
-        } else if (!scheduler.schedule(bell)) {
-            BellRepository.save(bell.copy(isEnabled = false))
-            pendingId = id
-            _needsAccess.value = true
-            return
+        if (!enabled && pendingId.value == id) dismissAccess()
+        viewModelScope.launch {
+            repository.setEnabled(id, enabled)?.let(::checkAccess)
         }
-        BellRepository.save(bell.copy(isEnabled = enabled))
+    }
+
+    private fun checkAccess(bell: BellItem) {
+        if (bell.scheduleFailed && !repository.canSchedule()) state["pendingId"] = bell.id
     }
 
     fun dismissAccess() {
-        _needsAccess.value = false
-        pendingId = null
+        state["pendingId"] = null
     }
 
     fun onSettingsResult() {
-        val id = pendingId ?: return
+        val id = pendingId.value ?: return
         dismissAccess()
-        if (scheduler.canSchedule()) setEnabled(id, true)
+        if (repository.canSchedule()) setEnabled(id, true)
     }
 }

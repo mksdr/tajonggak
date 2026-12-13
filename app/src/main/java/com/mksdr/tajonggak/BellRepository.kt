@@ -1,0 +1,115 @@
+package com.mksdr.tajonggak
+
+import java.time.DayOfWeek
+import java.time.ZonedDateTime
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+internal class BellRepository(
+    private val dao: BellDao,
+    private val alarms: AlarmScheduler,
+    private val now: () -> ZonedDateTime = { ZonedDateTime.now() }
+) {
+    val bells: Flow<List<BellItem>> = dao.observeAll()
+        .map { rows -> rows.map { it.toItem() } }
+        .distinctUntilChanged()
+    private val changes = Mutex()
+
+    // The UI and receiver share this lock. Once started, finish both sides even if the UI closes.
+    private suspend fun <T> change(block: suspend () -> T): T =
+        changes.withLock { withContext(Dispatchers.IO + NonCancellable) { block() } }
+
+    fun canSchedule() = alarms.canSchedule()
+
+    suspend fun add(name: String, hour: Int, minute: Int, days: Set<DayOfWeek>): BellItem = change {
+        val bell = BellEntity(
+            name = name.trim(), hour = hour, minute = minute, daysMask = days.toDaysMask()
+        )
+        val id = dao.insert(bell)
+        register(bell.copy(id = id)).toItem()
+    }
+
+    suspend fun update(
+        id: Long,
+        name: String,
+        hour: Int,
+        minute: Int,
+        days: Set<DayOfWeek>
+    ): Unit = change {
+        val current = dao.find(id) ?: return@change
+        val edited = current.copy(
+            name = name.trim(), hour = hour, minute = minute, daysMask = days.toDaysMask()
+        )
+        if (edited.isEnabled) register(edited) else dao.update(edited)
+    }
+
+    suspend fun setEnabled(id: Long, enabled: Boolean): BellItem? = change {
+        val bell = dao.find(id) ?: return@change null
+        if (enabled) register(bell).toItem() else disable(bell).toItem()
+    }
+
+    suspend fun delete(id: Long) = change {
+        val bell = dao.find(id) ?: return@change
+        dao.delete(id)
+        alarms.cancel(id, bell.revision)
+    }
+
+    // Consume each delivery at most once. Playback runs after releasing the lock.
+    suspend fun consume(id: Long, revision: Long): Boolean = change {
+        val bell = dao.find(id) ?: return@change false
+        if (!bell.isEnabled || bell.revision != revision) return@change false
+        if (bell.daysMask == 0) disable(bell) else register(bell)
+        true
+    }
+
+    // Called on screen entry only. A cold-start broadcast must consume its own revision first.
+    suspend fun reconcile() = change {
+        val currentTime = now().toInstant().toEpochMilli()
+        for (bell in dao.enabled()) {
+            val trigger = checkNotNull(bell.triggerAtMillis)
+            when {
+                !alarms.canSchedule() -> disable(bell, failed = true)
+                trigger > currentTime -> {
+                    // Replacing the same PendingIntent is idempotent.
+                    if (!alarms.schedule(bell.id, bell.revision, trigger)) disable(bell, failed = true)
+                }
+                // Allow a just-fired broadcast to reach the receiver when opening the screen.
+                currentTime - trigger < 60_000L -> continue
+                bell.daysMask == 0 -> disable(bell)
+                else -> register(bell)
+            }
+        }
+    }
+
+    private suspend fun register(bell: BellEntity): BellEntity {
+        val trigger = bell.toItem().nextTrigger(now()).toInstant().toEpochMilli()
+        val next = bell.copy(
+            isEnabled = true, triggerAtMillis = trigger, revision = bell.revision + 1,
+            scheduleFailed = false
+        )
+        // Only publish an enabled revision once AlarmManager accepts it. If the process
+        // dies before the commit, the receiver will reject the uncommitted revision.
+        if (!alarms.schedule(next.id, next.revision, trigger)) return disable(bell, failed = true)
+        try {
+            dao.update(next)
+        } catch (error: Exception) {
+            alarms.cancel(next.id, next.revision)
+            throw error
+        }
+        if (bell.isEnabled) alarms.cancel(bell.id, bell.revision)
+        return next
+    }
+
+    private suspend fun disable(bell: BellEntity, failed: Boolean = false): BellEntity {
+        val disabled = bell.copy(isEnabled = false, triggerAtMillis = null, scheduleFailed = failed)
+        dao.update(disabled)
+        if (bell.isEnabled) alarms.cancel(bell.id, bell.revision)
+        return disabled
+    }
+}

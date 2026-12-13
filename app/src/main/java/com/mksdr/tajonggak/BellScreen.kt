@@ -75,6 +75,13 @@ fun BellScreen(
                                 )
                                 Text(bell.selectedDays.sorted().joinToString(" ") { it.label }
                                     .ifEmpty { "한 번만" })
+                                if (bell.scheduleFailed) {
+                                    Text(
+                                        "예약할 수 없어 종소리를 껐습니다. 다시 켜서 시도해 주세요.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
                             }
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Switch(

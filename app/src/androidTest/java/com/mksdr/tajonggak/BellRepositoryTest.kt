@@ -1,0 +1,222 @@
+package com.mksdr.tajonggak
+
+import androidx.room.Room
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import java.time.DayOfWeek
+import java.time.ZonedDateTime
+import java.util.UUID
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.produceIn
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class BellRepositoryTest {
+    private val context = InstrumentationRegistry.getInstrumentation().targetContext
+    private val file = "test-${UUID.randomUUID()}.db"
+    private val alarms = TestAlarms()
+    private var now = ZonedDateTime.parse("2026-12-14T07:59:00+09:00[Asia/Seoul]")
+    private lateinit var db: BellDatabase
+    private lateinit var repository: BellRepository
+
+    @Before
+    fun open() {
+        db = Room.databaseBuilder(context, BellDatabase::class.java, file).build()
+        repository = BellRepository(db.bells(), alarms) { now }
+    }
+
+    private fun reopen() {
+        db.close()
+        open()
+    }
+
+    @After
+    fun close() {
+        db.close()
+        context.deleteDatabase(file)
+    }
+
+    @Test
+    fun flowReflectsSortedInsertsEditsAndDeletion() = runBlocking {
+        val stream = repository.bells.produceIn(this)
+        try {
+            withTimeout(10_000) {
+                assertTrue(stream.receive().isEmpty())
+                val late = repository.add(" 오후 ", 15, 30, emptySet())
+                val early = repository.add("아침", 8, 0, emptySet())
+                // An insert can be observed before AlarmManager confirms activation.
+                var rows = stream.receive()
+                while (rows.size < 2 || rows.any { !it.isEnabled }) rows = stream.receive()
+                assertEquals(listOf(early, late), rows)
+                repository.update(late.id, "새벽", 5, 10, setOf(DayOfWeek.SUNDAY))
+                val edited = late.copy(
+                    name = "새벽", hour = 5, minute = 10, selectedDays = setOf(DayOfWeek.SUNDAY)
+                )
+                assertEquals(listOf(edited, early), stream.receive())
+                repository.delete(early.id)
+                assertEquals(listOf(edited), stream.receive())
+            }
+        } finally {
+            stream.cancel()
+        }
+    }
+
+    @Test
+    fun fileReopenPreservesAllFieldsAndDisabledState() = runBlocking {
+        val days = setOf(DayOfWeek.WEDNESDAY, DayOfWeek.SUNDAY)
+        val id = repository.add("종소리", 6, 0, emptySet()).id
+        repository.update(id, "점심", 12, 45, days)
+        repository.setEnabled(id, false)
+        reopen()
+        assertEquals(BellItem(id, "점심", 12, 45, days, false), repository.bells.first().single())
+        repository.setEnabled(id, true)
+        reopen()
+        assertEquals(BellItem(id, "점심", 12, 45, days, true), repository.bells.first().single())
+        repository.delete(id)
+        reopen()
+        assertTrue(repository.bells.first().isEmpty())
+    }
+
+    @Test
+    fun disabledDeletedAndSupersededDeliveriesAreIgnored() = runBlocking {
+        val id = repository.add("반복", 8, 0, setOf(DayOfWeek.MONDAY)).id
+        val first = alarms.active.keys.single().second
+        repository.setEnabled(id, false)
+        reopen()
+        assertFalse(repository.consume(id, first))
+        repository.setEnabled(id, true)
+        val second = alarms.active.keys.single().second
+        assertFalse(repository.consume(id, first))
+        repository.update(id, "수정", 9, 0, emptySet())
+        assertFalse(repository.consume(id, second))
+        val latest = alarms.active.keys.single().second
+        repository.delete(id)
+        reopen()
+        assertFalse(repository.consume(id, latest))
+        assertNull(db.bells().find(id))
+        assertTrue(alarms.active.isEmpty())
+    }
+
+    @Test
+    fun oneTimeDeliveryAfterReopenIsConsumedOnlyOnce() = runBlocking {
+        val id = repository.add("한 번", 8, 0, emptySet()).id
+        val revision = alarms.active.keys.single().second
+        reopen()
+        now = now.plusMinutes(1)
+        val results = List(2) { async { repository.consume(id, revision) } }.awaitAll()
+        assertEquals(1, results.count { it })
+        assertTrue(alarms.active.isEmpty())
+        reopen()
+        assertFalse(repository.bells.first().single().isEnabled)
+    }
+
+    @Test
+    fun repeatAfterReopenSchedulesNextWeekAndRejectsDuplicate() = runBlocking {
+        val id = repository.add("월요일", 8, 0, setOf(DayOfWeek.MONDAY)).id
+        val revision = alarms.active.keys.single().second
+        reopen()
+        now = now.plusMinutes(1)
+        assertTrue(repository.consume(id, revision))
+        assertFalse(repository.consume(id, revision))
+        val row = checkNotNull(db.bells().find(id))
+        assertTrue(row.isEnabled)
+        assertEquals(now.plusWeeks(1).toInstant().toEpochMilli(), row.triggerAtMillis)
+        assertEquals(mapOf((id to row.revision) to row.triggerAtMillis), alarms.active)
+    }
+
+    @Test
+    fun initialAndRepeatFailurePreserveSettingsAndStayOffUntilExplicitRetry() = runBlocking {
+        val days = setOf(DayOfWeek.MONDAY)
+        alarms.accept = false
+        val failed = repository.add("월요일", 8, 0, days)
+        assertEquals(BellItem(failed.id, "월요일", 8, 0, days, false, true), failed)
+        reopen()
+        alarms.accept = true
+        repository.reconcile()
+        assertEquals(failed, repository.bells.first().single())
+        assertTrue(alarms.active.isEmpty())
+        val retry = checkNotNull(repository.setEnabled(failed.id, true))
+        assertFalse(retry.scheduleFailed)
+        alarms.accept = false
+        now = now.plusMinutes(1)
+        assertTrue(repository.consume(failed.id, alarms.active.keys.single().second))
+        reopen()
+        assertEquals(failed, repository.bells.first().single())
+        assertTrue(alarms.active.isEmpty())
+    }
+
+    @Test
+    fun failedEditKeepsNewSettingsAndInvalidatesPreviousAlarm() = runBlocking {
+        val id = repository.add("수정 전", 8, 0, emptySet()).id
+        val revision = alarms.active.keys.single().second
+        alarms.accept = false
+        repository.update(id, "수정 후", 9, 15, setOf(DayOfWeek.FRIDAY))
+        reopen()
+        assertFalse(repository.consume(id, revision))
+        assertTrue(alarms.active.isEmpty())
+        assertEquals(
+            BellItem(id, "수정 후", 9, 15, setOf(DayOfWeek.FRIDAY), false, true),
+            repository.bells.first().single()
+        )
+    }
+
+    @Test
+    fun reopeningAtTriggerTimeDoesNotInvalidatePendingDelivery() = runBlocking {
+        val id = repository.add("정각", 8, 0, emptySet()).id
+        val revision = alarms.active.keys.single().second
+        reopen()
+        now = now.plusMinutes(1).plusSeconds(1)
+        repository.reconcile()
+        assertTrue(repository.consume(id, revision))
+        assertFalse(repository.consume(id, revision))
+    }
+
+    @Test
+    fun reconciliationRepairsMissingSchedulesAndExpiresPastOneTimeBell() = runBlocking {
+        val once = repository.add("한 번", 8, 0, emptySet())
+        val weekly = repository.add("매주", 8, 0, setOf(DayOfWeek.MONDAY))
+        val expected = alarms.active.toMap()
+        alarms.active.clear()
+        reopen()
+        repository.reconcile()
+        assertEquals(expected, alarms.active)
+        now = now.plusMinutes(5)
+        repository.reconcile()
+        assertFalse(checkNotNull(db.bells().find(once.id)).isEnabled)
+        assertEquals(weekly.id, alarms.active.keys.single().first)
+        assertEquals(now.plusWeeks(1).withMinute(0).toInstant().toEpochMilli(), alarms.active.values.single())
+        alarms.permission = false
+        repository.reconcile()
+        assertTrue(alarms.active.isEmpty())
+        assertTrue(checkNotNull(db.bells().find(weekly.id)).scheduleFailed)
+    }
+
+    private class TestAlarms : AlarmScheduler {
+        val active = mutableMapOf<Pair<Long, Long>, Long>()
+        var accept = true
+        var permission = true
+
+        override fun canSchedule() = permission
+
+        override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): Boolean {
+            if (!accept || !permission) return false
+            active[id to revision] = triggerAtMillis
+            return true
+        }
+
+        override fun cancel(id: Long, revision: Long) {
+            active.remove(id to revision)
+        }
+    }
+}
