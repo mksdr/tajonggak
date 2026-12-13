@@ -115,16 +115,12 @@ internal class BellRepository(
             isEnabled = true, triggerAtMillis = trigger, revision = bell.revision + 1,
             scheduleFailed = false
         )
-        // Only publish an enabled revision once AlarmManager accepts it. If the process
-        // dies before the commit, the receiver will reject the uncommitted revision.
-        if (!alarms.schedule(next.id, next.revision, trigger)) return disable(bell, failed = true)
-        try {
-            dao.update(next)
-        } catch (error: Exception) {
-            alarms.cancel(next.id, next.revision)
-            throw error
-        }
+        // Commit the desired occurrence first so even a process restart rejects the old revision.
+        // Reconciliation can re-arm this stored occurrence if registration is interrupted.
+        dao.update(next)
+        val registered = alarms.schedule(next.id, next.revision, trigger)
         if (bell.isEnabled) alarms.cancel(bell.id, bell.revision)
+        if (!registered) return disable(next, failed = true)
         return next
     }
 

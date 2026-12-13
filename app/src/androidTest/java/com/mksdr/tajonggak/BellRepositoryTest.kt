@@ -59,7 +59,7 @@ class BellRepositoryTest {
                 assertTrue(stream.receive().isEmpty())
                 val late = repository.add(" 오후 ", 15, 30, emptySet())
                 val early = repository.add("아침", 8, 0, emptySet())
-                // An insert can be observed before AlarmManager confirms activation.
+                // An insert can be observed before its scheduled occurrence is stored.
                 var rows = stream.receive()
                 while (rows.size < 2 || rows.any { !it.isEnabled }) rows = stream.receive()
                 assertEquals(listOf(early, late), rows)
@@ -288,6 +288,30 @@ class BellRepositoryTest {
     }
 
     @Test
+    fun interruptedEditRejectsTheOldAlarmAndRecoversTheStoredOccurrence() = runBlocking {
+        val id = repository.add("수정 전", 8, 0, emptySet()).id
+        val oldRevision = alarms.active.keys.single().second
+        alarms.interruptRegistration = true
+        try {
+            repository.update(id, "수정 후", 9, 15, emptySet())
+            error("Expected registration to be interrupted")
+        } catch (_: InterruptedRegistration) {
+            // The new schedule was accepted, but the old PendingIntent is still active.
+        }
+        assertEquals(2, alarms.active.size)
+        reopen()
+        now = now.plusMinutes(1)
+        val saved = checkNotNull(db.bells().find(id))
+        assertEquals("수정 후", saved.name)
+        assertFalse(repository.isCurrent(id, oldRevision))
+        assertFalse(repository.consume(id, oldRevision))
+        val next = id to saved.revision
+        assertEquals(saved.triggerAtMillis, alarms.active.remove(next))
+        repository.reconcile()
+        assertEquals(saved.triggerAtMillis, alarms.active[next])
+    }
+
+    @Test
     fun failedEditKeepsNewSettingsAndInvalidatesPreviousAlarm() = runBlocking {
         val id = repository.add("수정 전", 8, 0, emptySet()).id
         val revision = alarms.active.keys.single().second
@@ -333,16 +357,23 @@ class BellRepositoryTest {
         assertTrue(checkNotNull(db.bells().find(weekly.id)).scheduleFailed)
     }
 
+    private class InterruptedRegistration : RuntimeException()
+
     private class TestAlarms : AlarmScheduler {
         val active = mutableMapOf<Pair<Long, Long>, Long>()
         var accept = true
         var permission = true
+        var interruptRegistration = false
 
         override fun canSchedule() = permission
 
         override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): Boolean {
             if (!accept || !permission) return false
             active[id to revision] = triggerAtMillis
+            if (interruptRegistration) {
+                interruptRegistration = false
+                throw InterruptedRegistration()
+            }
             return true
         }
 
