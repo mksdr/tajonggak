@@ -207,17 +207,49 @@ class BellRepositoryTest {
     }
 
     @Test
-    fun earlyDeliveryLeavesBellPendingAndPromptRedeliveryPlaysOnce() = runBlocking {
+    fun earlyDeliveryRearmsSameOccurrenceAndPromptRedeliveryPlaysOnce() = runBlocking {
         val id = repository.add("정각", 8, 0, emptySet()).id
-        val revision = alarms.active.keys.single().second
+        val original = checkNotNull(db.bells().find(id))
+        val revision = original.revision
         val trigger = now.plusMinutes(1)
         now = trigger.minusNanos(1_000_000)
+        // AlarmManager has removed the one-shot alarm by the time the service receives it.
+        alarms.active.remove(id to revision)
         assertFalse(repository.consume(id, revision))
-        assertTrue(repository.isCurrent(id, revision))
+        assertEquals(mapOf((id to revision) to trigger.toInstant().toEpochMilli()), alarms.active)
+        assertEquals(original, db.bells().find(id))
         reopen()
         now = trigger.plusSeconds(60).minusNanos(1_000_000)
         assertTrue(repository.consume(id, revision))
         assertFalse(repository.consume(id, revision))
+        assertTrue(alarms.active.isEmpty())
+    }
+
+    @Test
+    fun earlyRepeatRestoresSavedTriggerEvenIfTheClockMovedBack() = runBlocking {
+        val id = repository.add("매일", 8, 0, DayOfWeek.values().toSet()).id
+        val revision = alarms.active.keys.single().second
+        val trigger = now.plusMinutes(1)
+        alarms.active.remove(id to revision)
+        now = now.minusDays(1)
+        assertFalse(repository.consume(id, revision))
+        assertEquals(mapOf((id to revision) to trigger.toInstant().toEpochMilli()), alarms.active)
+        now = trigger
+        assertTrue(repository.consume(id, revision))
+        assertEquals(trigger.plusDays(1).toInstant().toEpochMilli(), alarms.active.values.single())
+    }
+
+    @Test
+    fun failedEarlyRearmPreservesSettingsAndRecordsFailure() = runBlocking {
+        val bell = repository.add("아침", 8, 0, setOf(DayOfWeek.MONDAY))
+        val revision = alarms.active.keys.single().second
+        alarms.active.remove(bell.id to revision)
+        alarms.accept = false
+        assertFalse(repository.consume(bell.id, revision))
+        reopen()
+        assertEquals(bell.copy(isEnabled = false, scheduleFailed = true), repository.bells.first().single())
+        assertNull(db.bells().find(bell.id)?.triggerAtMillis)
+        assertTrue(alarms.active.isEmpty())
     }
 
     @Test

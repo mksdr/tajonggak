@@ -75,7 +75,11 @@ internal class BellRepository(
         val bell = current(id, revision) ?: return@change false
         val trigger = bell.triggerAtMillis ?: return@change false
         val currentTime = now().toInstant().toEpochMilli()
-        if (currentTime < trigger) return@change false
+        if (currentTime < trigger) {
+            // The one-shot alarm already fired, even if the clock moved back before playback.
+            rearm(bell, trigger)
+            return@change false
+        }
 
         // A missed occurrence still needs to be retired, even when it is too late to play.
         advance(bell)
@@ -89,14 +93,16 @@ internal class BellRepository(
             val trigger = checkNotNull(bell.triggerAtMillis)
             when {
                 !alarms.canSchedule() -> disable(bell, failed = true)
-                trigger > currentTime -> {
-                    // Replacing the same PendingIntent is idempotent.
-                    if (!alarms.schedule(bell.id, bell.revision, trigger)) disable(bell, failed = true)
-                }
+                trigger > currentTime -> rearm(bell, trigger)
                 // Leave the current occurrence available to the service during the delivery window.
                 currentTime - trigger >= DELIVERY_WINDOW_MILLIS -> advance(bell)
             }
         }
+    }
+
+    // Reuse the stored occurrence so that a second request replaces the same PendingIntent.
+    private suspend fun rearm(bell: BellEntity, trigger: Long) {
+        if (!alarms.schedule(bell.id, bell.revision, trigger)) disable(bell, failed = true)
     }
 
     private suspend fun advance(bell: BellEntity) {
