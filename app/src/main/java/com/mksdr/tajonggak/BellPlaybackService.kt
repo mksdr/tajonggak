@@ -56,6 +56,7 @@ class BellPlaybackService : Service() {
                 stopSelf(startId)
             }
         }
+        // A prompt restart can recover queued bells. consume() skips expired occurrences.
         return START_REDELIVER_INTENT
     }
 

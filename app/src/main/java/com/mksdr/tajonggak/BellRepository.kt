@@ -11,6 +11,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+private const val DELIVERY_WINDOW_MILLIS = 60_000L
+
 internal class BellRepository(
     private val dao: BellDao,
     private val alarms: AlarmScheduler,
@@ -71,8 +73,13 @@ internal class BellRepository(
     // Recheck inside the mutation lock. A queued delivery may have been edited or cancelled.
     suspend fun consume(id: Long, revision: Long): Boolean = change {
         val bell = current(id, revision) ?: return@change false
-        if (bell.daysMask == 0) disable(bell) else register(bell)
-        true
+        val trigger = bell.triggerAtMillis ?: return@change false
+        val currentTime = now().toInstant().toEpochMilli()
+        if (currentTime < trigger) return@change false
+
+        // A missed occurrence still needs to be retired, even when it is too late to play.
+        advance(bell)
+        currentTime - trigger < DELIVERY_WINDOW_MILLIS
     }
 
     // Called on screen entry only. A cold-start broadcast must consume its own revision first.
@@ -86,12 +93,14 @@ internal class BellRepository(
                     // Replacing the same PendingIntent is idempotent.
                     if (!alarms.schedule(bell.id, bell.revision, trigger)) disable(bell, failed = true)
                 }
-                // Allow a just-fired broadcast to reach the receiver when opening the screen.
-                currentTime - trigger < 60_000L -> continue
-                bell.daysMask == 0 -> disable(bell)
-                else -> register(bell)
+                // Leave the current occurrence available to the service during the delivery window.
+                currentTime - trigger >= DELIVERY_WINDOW_MILLIS -> advance(bell)
             }
         }
+    }
+
+    private suspend fun advance(bell: BellEntity) {
+        if (bell.daysMask == 0) disable(bell) else register(bell)
     }
 
     private suspend fun register(bell: BellEntity): BellEntity {

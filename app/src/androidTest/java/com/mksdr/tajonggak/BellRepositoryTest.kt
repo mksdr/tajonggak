@@ -177,6 +177,50 @@ class BellRepositoryTest {
     }
 
     @Test
+    fun redeliveredOneTimeBellExpiresAtOneMinuteWithoutPlaying() = runBlocking {
+        val id = repository.add("한 번", 8, 0, emptySet()).id
+        val revision = alarms.active.keys.single().second
+        now = now.plusMinutes(1)
+        assertTrue(repository.isCurrent(id, revision))
+        // Simulate process death after the service was asked to play but before it consumed.
+        reopen()
+        now = now.plusMinutes(1)
+        assertFalse(repository.consume(id, revision))
+        assertFalse(checkNotNull(db.bells().find(id)).isEnabled)
+        assertTrue(alarms.active.isEmpty())
+    }
+
+    @Test
+    fun staleRepeatAfterRestartSchedulesNextOccurrenceWithoutPlaying() = runBlocking {
+        val id = repository.add("매주", 8, 0, setOf(DayOfWeek.MONDAY)).id
+        val revision = alarms.active.keys.single().second
+        val trigger = now.plusMinutes(1)
+        reopen()
+        now = trigger.plusHours(2)
+        assertFalse(repository.consume(id, revision))
+        val next = checkNotNull(db.bells().find(id))
+        assertTrue(next.isEnabled)
+        assertTrue(next.revision > revision)
+        assertEquals(trigger.plusWeeks(1).toInstant().toEpochMilli(), next.triggerAtMillis)
+        assertEquals(mapOf((id to next.revision) to next.triggerAtMillis), alarms.active)
+        assertFalse(repository.consume(id, revision))
+    }
+
+    @Test
+    fun earlyDeliveryLeavesBellPendingAndPromptRedeliveryPlaysOnce() = runBlocking {
+        val id = repository.add("정각", 8, 0, emptySet()).id
+        val revision = alarms.active.keys.single().second
+        val trigger = now.plusMinutes(1)
+        now = trigger.minusNanos(1_000_000)
+        assertFalse(repository.consume(id, revision))
+        assertTrue(repository.isCurrent(id, revision))
+        reopen()
+        now = trigger.plusSeconds(60).minusNanos(1_000_000)
+        assertTrue(repository.consume(id, revision))
+        assertFalse(repository.consume(id, revision))
+    }
+
+    @Test
     fun repeatAfterReopenSchedulesNextWeekAndRejectsDuplicate() = runBlocking {
         val id = repository.add("월요일", 8, 0, setOf(DayOfWeek.MONDAY)).id
         val revision = alarms.active.keys.single().second
