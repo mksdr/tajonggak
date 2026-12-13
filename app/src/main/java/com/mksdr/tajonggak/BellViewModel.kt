@@ -6,10 +6,18 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import java.time.DayOfWeek
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
-class BellViewModel(application: Application, private val state: SavedStateHandle) :
-    AndroidViewModel(application) {
-    private val repository = (application as BellApplication).repository
+class BellViewModel internal constructor(
+    application: Application,
+    private val state: SavedStateHandle,
+    private val repository: BellRepository
+) : AndroidViewModel(application) {
+    constructor(application: Application, state: SavedStateHandle) :
+        this(application, state, (application as BellApplication).repository)
+
+    private val mutations = Mutex()
     val bells = repository.bells
     val pendingId = state.getStateFlow<Long?>("pendingId", null)
 
@@ -17,26 +25,31 @@ class BellViewModel(application: Application, private val state: SavedStateHandl
         viewModelScope.launch { repository.reconcile() }
     }
 
-    fun add(name: String, hour: Int, minute: Int, days: Set<DayOfWeek>) {
-        viewModelScope.launch {
-            checkAccess(repository.add(name, hour, minute, days))
+    // Keep each permission result in the same order as the user actions that produced it.
+    private fun mutate(action: suspend () -> Unit) {
+        viewModelScope.launch { mutations.withLock { action() } }
+    }
+
+    fun add(name: String, hour: Int, minute: Int, days: Set<DayOfWeek>) = mutate {
+        val bell = repository.add(name, hour, minute, days)
+        updateAccess(bell.id, bell)
+    }
+
+    fun delete(id: Long) = mutate {
+        repository.delete(id)
+        updateAccess(id, null)
+    }
+
+    fun setEnabled(id: Long, enabled: Boolean) = mutate {
+        updateAccess(id, repository.setEnabled(id, enabled))
+    }
+
+    private fun updateAccess(id: Long, bell: BellItem?) {
+        if (bell?.scheduleFailed == true && !repository.canSchedule()) {
+            state["pendingId"] = id
+        } else if (pendingId.value == id) {
+            dismissAccess()
         }
-    }
-
-    fun delete(id: Long) {
-        if (pendingId.value == id) dismissAccess()
-        viewModelScope.launch { repository.delete(id) }
-    }
-
-    fun setEnabled(id: Long, enabled: Boolean) {
-        if (!enabled && pendingId.value == id) dismissAccess()
-        viewModelScope.launch {
-            repository.setEnabled(id, enabled)?.let(::checkAccess)
-        }
-    }
-
-    private fun checkAccess(bell: BellItem) {
-        if (bell.scheduleFailed && !repository.canSchedule()) state["pendingId"] = bell.id
     }
 
     fun dismissAccess() {
