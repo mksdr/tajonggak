@@ -40,6 +40,14 @@ class BellViewModel internal constructor(
         updateAccess(bell.id, bell)
     }
 
+    fun update(id: Long, name: String, hour: Int, minute: Int, days: Set<DayOfWeek>) = mutate {
+        val result = repository.update(id, name, hour, minute, days)
+        when {
+            result == null -> updateAccess(id, null)
+            result.rescheduled -> updateAccess(id, result.bell)
+        }
+    }
+
     fun delete(id: Long) = mutate {
         repository.delete(id)
         updateAccess(id, null)

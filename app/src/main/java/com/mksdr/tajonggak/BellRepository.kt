@@ -14,6 +14,8 @@ import kotlinx.coroutines.withContext
 
 private const val DELIVERY_WINDOW_MILLIS = 60_000L
 
+internal data class BellUpdate(val bell: BellItem, val rescheduled: Boolean)
+
 internal class BellRepository(
     private val dao: BellDao,
     private val alarms: AlarmScheduler,
@@ -45,12 +47,17 @@ internal class BellRepository(
         hour: Int,
         minute: Int,
         days: Set<DayOfWeek>
-    ): Unit = change {
-        val current = dao.find(id) ?: return@change
+    ): BellUpdate? = change {
+        val current = dao.find(id) ?: return@change null
         val edited = current.copy(
             name = name.trim(), hour = hour, minute = minute, daysMask = days.toDaysMask()
         )
-        if (edited.isEnabled) register(edited) else dao.update(edited)
+        if (edited.isEnabled) {
+            BellUpdate(register(edited).toItem(), rescheduled = true)
+        } else {
+            dao.update(edited)
+            BellUpdate(edited.toItem(), rescheduled = false)
+        }
     }
 
     suspend fun setEnabled(id: Long, enabled: Boolean): BellItem? = change {
