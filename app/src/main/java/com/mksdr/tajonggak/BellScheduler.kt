@@ -38,11 +38,28 @@ internal class BellScheduler(private val context: Context) : AlarmScheduler {
         return PendingIntent.getBroadcast(context, 0, intent, flags or PendingIntent.FLAG_IMMUTABLE)
     }
 
+    // Shared activity intent for system alarm UI; never cancelled with an individual bell.
+    private fun showIntent(): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        return PendingIntent.getActivity(
+            context,
+            0,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): Boolean {
         if (!canSchedule()) return false
         return try {
             val alarm = checkNotNull(operation(id, revision, 0))
-            alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMillis, alarm)
+            // Alarm clocks avoid Doze's 9-minute idle throttling that would exceed the 60s window.
+            val info = AlarmManager.AlarmClockInfo(triggerAtMillis, showIntent())
+            alarms.setAlarmClock(info, alarm)
             true
         } catch (error: RuntimeException) {
             // Permission can change during registration. The system also limits pending alarms.
