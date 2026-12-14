@@ -1,15 +1,22 @@
 package com.mksdr.tajonggak
 
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
+import android.app.job.JobService
 import android.content.ComponentName
 import android.content.ContextWrapper
 import android.content.Intent
+import android.os.Build
 import androidx.core.net.toUri
 import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.time.DayOfWeek
+import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.first
@@ -706,6 +713,276 @@ class BellRepositoryTest {
         }
     }
 
+    @Test
+    fun timeChangeReceiverDispatchesAndServiceRecalculatesWithoutDuplicates() = runBlocking {
+        val receiver = BellTimeChangeReceiver()
+        val jobService = BellTimeChangeJobService()
+        var dispatchCount = 0
+        val enqueue: (android.content.Context) -> Boolean = {
+            dispatchCount += 1
+            true
+        }
+        val finishCalls = CopyOnWriteArrayList<Boolean>()
+        suspend fun runDispatchedJob() {
+            assertTrue(jobService.startRecalculation(repository) { finishCalls += it })
+            withTimeout(10_000) { jobService.awaitWork() }
+        }
+        try {
+            val oncePassed = repository.add("지나갈 1회", 8, 0, emptySet())
+            val weekly = repository.add("매주 월요일", 8, 0, setOf(DayOfWeek.MONDAY))
+            val dailySeven = repository.add("매일 7시", 7, 0, DayOfWeek.values().toSet())
+
+            val onceInitial = checkNotNull(db.bells().find(oncePassed.id))
+            val weeklyInitial = checkNotNull(db.bells().find(weekly.id))
+            val dailyInitial = checkNotNull(db.bells().find(dailySeven.id))
+
+            // Unrelated action is ignored and does not enqueue a job.
+            now = ZonedDateTime.parse("2026-12-14T06:30:00+09:00[Asia/Seoul]")
+            assertFalse(receiver.dispatch(context, Intent(Intent.ACTION_BOOT_COMPLETED), enqueue))
+            assertEquals(0, dispatchCount)
+
+            // Manual backward time change dispatches a job and pulls daily 07:00 earlier to today 07:00.
+            assertTrue(receiver.dispatch(context, Intent(Intent.ACTION_TIME_CHANGED), enqueue))
+            assertEquals(1, dispatchCount)
+            runDispatchedJob()
+            reopen()
+
+            val todaySeven = ZonedDateTime.parse("2026-12-14T07:00:00+09:00[Asia/Seoul]")
+                .toInstant().toEpochMilli()
+            val dailyAfterBack = checkNotNull(db.bells().find(dailySeven.id))
+            assertEquals(todaySeven, dailyAfterBack.triggerAtMillis)
+            assertTrue(dailyAfterBack.revision > dailyInitial.revision)
+
+            // Timezone change uses the live refreshed zone (UTC) instead of a persisted extra.
+            now = now.withZoneSameInstant(ZoneId.of("UTC"))
+            val tzIntent = Intent(Intent.ACTION_TIMEZONE_CHANGED)
+            assertTrue(receiver.dispatch(context, tzIntent, enqueue))
+            runDispatchedJob()
+
+            // Duplicate timezone + time broadcasts must not create duplicate alarms or churn revisions.
+            assertTrue(receiver.dispatch(context, tzIntent, enqueue))
+            runDispatchedJob()
+            assertTrue(receiver.dispatch(context, Intent(Intent.ACTION_TIME_CHANGED), enqueue))
+            runDispatchedJob()
+            reopen()
+
+            val utcSeven = ZonedDateTime.parse("2026-12-14T07:00:00Z[UTC]").toInstant().toEpochMilli()
+            val utcEight = ZonedDateTime.parse("2026-12-14T08:00:00Z[UTC]").toInstant().toEpochMilli()
+            val onceInUtc = checkNotNull(db.bells().find(oncePassed.id))
+            val weeklyInUtc = checkNotNull(db.bells().find(weekly.id))
+            val dailyInUtc = checkNotNull(db.bells().find(dailySeven.id))
+
+            assertEquals(utcEight, onceInUtc.triggerAtMillis)
+            assertEquals(utcEight, weeklyInUtc.triggerAtMillis)
+            assertEquals(utcSeven, dailyInUtc.triggerAtMillis)
+            assertEquals(onceInitial.revision + 1, onceInUtc.revision)
+            assertEquals(weeklyInitial.revision + 1, weeklyInUtc.revision)
+            assertEquals(dailyAfterBack.revision + 1, dailyInUtc.revision)
+            assertEquals(
+                mapOf(
+                    (oncePassed.id to onceInUtc.revision) to utcEight,
+                    (weekly.id to weeklyInUtc.revision) to utcEight,
+                    (dailySeven.id to dailyInUtc.revision) to utcSeven
+                ),
+                alarms.active
+            )
+
+            // Manual forward time change past 08:00 UTC retires the one-time bell and advances repeating ones.
+            now = ZonedDateTime.parse("2026-12-14T08:05:00Z[UTC]")
+            assertTrue(receiver.dispatch(context, Intent(Intent.ACTION_TIME_CHANGED), enqueue))
+            runDispatchedJob()
+            reopen()
+
+            val retiredOnce = checkNotNull(db.bells().find(oncePassed.id))
+            val nextWeekly = checkNotNull(db.bells().find(weekly.id))
+            val nextDaily = checkNotNull(db.bells().find(dailySeven.id))
+            val nextMondayEightUtc = ZonedDateTime.parse("2026-12-21T08:00:00Z[UTC]").toInstant().toEpochMilli()
+            val tomorrowSevenUtc = ZonedDateTime.parse("2026-12-15T07:00:00Z[UTC]").toInstant().toEpochMilli()
+
+            assertFalse(retiredOnce.isEnabled)
+            assertFalse(retiredOnce.scheduleFailed)
+            assertNull(retiredOnce.triggerAtMillis)
+            assertEquals(nextMondayEightUtc, nextWeekly.triggerAtMillis)
+            assertEquals(tomorrowSevenUtc, nextDaily.triggerAtMillis)
+            assertEquals(
+                mapOf(
+                    (weekly.id to nextWeekly.revision) to nextMondayEightUtc,
+                    (dailySeven.id to nextDaily.revision) to tomorrowSevenUtc
+                ),
+                alarms.active
+            )
+            assertEquals(listOf(false, false, false, false, false), finishCalls.toList())
+        } finally {
+            jobService.onDestroy()
+        }
+    }
+
+    @Test
+    fun timeChangeJobServiceLifecycleHandlesStopResumeAndFailureRetry() = runBlocking {
+        val jobService = BellTimeChangeJobService()
+        val finishCalls = CopyOnWriteArrayList<Boolean>()
+        val releaseFirst = CompletableDeferred<Unit>()
+        try {
+            val first = repository.add("첫째", 8, 0, setOf(DayOfWeek.MONDAY))
+            val second = repository.add("둘째", 9, 0, setOf(DayOfWeek.MONDAY))
+            val secondInitial = checkNotNull(db.bells().find(second.id))
+
+            now = now.withZoneSameInstant(ZoneId.of("UTC"))
+            val enteredFirst = CompletableDeferred<Unit>()
+            alarms.onSchedule = { id, _ ->
+                if (id == first.id && !enteredFirst.isCompleted) {
+                    enteredFirst.complete(Unit)
+                    runBlocking { withTimeout(10_000) { releaseFirst.await() } }
+                }
+            }
+
+            // Simulate JobService stop mid-run: finish is not invoked and stop requests reschedule.
+            assertTrue(jobService.startRecalculation(repository) { finishCalls += it })
+            withTimeout(10_000) { enteredFirst.await() }
+            assertTrue(jobService.stopRecalculation())
+            releaseFirst.complete(Unit)
+            withTimeout(10_000) { jobService.awaitWork() }
+            alarms.onSchedule = null
+
+            assertTrue(finishCalls.isEmpty())
+            val utcEight = ZonedDateTime.parse("2026-12-14T08:00:00Z[UTC]").toInstant().toEpochMilli()
+            val utcNine = ZonedDateTime.parse("2026-12-14T09:00:00Z[UTC]").toInstant().toEpochMilli()
+            val firstAfterStop = checkNotNull(db.bells().find(first.id))
+            assertEquals(utcEight, firstAfterStop.triggerAtMillis)
+            assertEquals(secondInitial, db.bells().find(second.id))
+
+            // Simulate an unexpected error during a run: finish requests reschedule (true).
+            alarms.interruptRegistration = true
+            assertTrue(jobService.startRecalculation(repository) { finishCalls += it })
+            withTimeout(10_000) { jobService.awaitWork() }
+            assertEquals(listOf(true), finishCalls.toList())
+
+            // Rescheduled retry completes all bells and finishes with wantsReschedule = false.
+            assertTrue(jobService.startRecalculation(repository) { finishCalls += it })
+            withTimeout(10_000) { jobService.awaitWork() }
+            reopen()
+
+            assertEquals(listOf(true, false), finishCalls.toList())
+            val firstFinal = checkNotNull(db.bells().find(first.id))
+            val secondFinal = checkNotNull(db.bells().find(second.id))
+            assertEquals(firstAfterStop.revision, firstFinal.revision)
+            assertEquals(utcEight, firstFinal.triggerAtMillis)
+            assertEquals(utcNine, secondFinal.triggerAtMillis)
+        } finally {
+            releaseFirst.complete(Unit)
+            alarms.onSchedule = null
+            jobService.onDestroy()
+        }
+    }
+
+    @Test
+    fun timeChangeJobServiceHandlesDstTransitionAndPersistsRecalculatedTrigger() = runBlocking {
+        val receiver = BellTimeChangeReceiver()
+        val jobService = BellTimeChangeJobService()
+        val finishCalls = CopyOnWriteArrayList<Boolean>()
+        var dispatched = false
+        try {
+            now = ZonedDateTime.parse("2026-03-07T22:00:00-05:00[America/Jamaica]")
+            val morning = repository.add("아침", 8, 0, DayOfWeek.values().toSet())
+
+            now = now.withZoneSameInstant(ZoneId.of("America/New_York"))
+            assertTrue(receiver.dispatch(context, Intent(Intent.ACTION_TIMEZONE_CHANGED)) {
+                dispatched = true
+                true
+            })
+            assertTrue(dispatched)
+            assertTrue(jobService.startRecalculation(repository) { finishCalls += it })
+            withTimeout(10_000) { jobService.awaitWork() }
+            reopen()
+
+            val edtMorning = ZonedDateTime.parse("2026-03-08T08:00:00-04:00[America/New_York]")
+                .toInstant().toEpochMilli()
+            val saved = checkNotNull(db.bells().find(morning.id))
+            assertTrue(saved.isEnabled)
+            assertEquals(edtMorning, saved.triggerAtMillis)
+            assertEquals(mapOf((morning.id to saved.revision) to edtMorning), alarms.active)
+            assertEquals(listOf(false), finishCalls.toList())
+        } finally {
+            jobService.onDestroy()
+        }
+    }
+
+    @Test
+    fun timeChangeJobServiceCoalescesByJobIdFallsBackFromExpeditedAndSchedulesWithSystem() {
+        val expectedService = ComponentName(context, BellTimeChangeJobService::class.java)
+        val pendingById = mutableMapOf<Int, JobInfo>()
+        var attempts = 0
+
+        // Duplicate enqueues replace the single entry keyed by TIME_CHANGE_JOB_ID without persisting zone extras.
+        repeat(3) {
+            assertTrue(BellTimeChangeJobService.enqueue(context) { info ->
+                attempts += 1
+                pendingById[info.id] = info
+                JobScheduler.RESULT_SUCCESS
+            })
+        }
+        assertEquals(3, attempts)
+        assertEquals(setOf(TIME_CHANGE_JOB_ID), pendingById.keys)
+        val coalesced = pendingById.getValue(TIME_CHANGE_JOB_ID)
+        assertEquals(expectedService, coalesced.service)
+        assertTrue(coalesced.isPersisted)
+        assertTrue(coalesced.extras.isEmpty)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            assertTrue(coalesced.isExpedited)
+        } else {
+            assertEquals(0L, coalesced.maxExecutionDelayMillis)
+        }
+
+        // If expedited scheduling is rejected, enqueue falls back to a persisted immediate-deadline job.
+        val fallbackPending = mutableMapOf<Int, JobInfo>()
+        assertTrue(BellTimeChangeJobService.enqueue(context) { info ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && info.isExpedited) {
+                JobScheduler.RESULT_FAILURE
+            } else {
+                fallbackPending[info.id] = info
+                JobScheduler.RESULT_SUCCESS
+            }
+        })
+        assertEquals(setOf(TIME_CHANGE_JOB_ID), fallbackPending.keys)
+        val fallback = fallbackPending.getValue(TIME_CHANGE_JOB_ID)
+        assertTrue(fallback.isPersisted)
+        assertTrue(fallback.extras.isEmpty)
+        assertEquals(0L, fallback.maxExecutionDelayMillis)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            assertFalse(fallback.isExpedited)
+        }
+
+        // Verify the real system JobScheduler accepts the built JobInfo.
+        val scheduler = context.getSystemService(JobScheduler::class.java)!!
+        try {
+            scheduler.cancel(TIME_CHANGE_JOB_ID)
+            assertTrue(BellTimeChangeJobService.enqueue(context))
+        } finally {
+            scheduler.cancel(TIME_CHANGE_JOB_ID)
+        }
+    }
+
+    @Test
+    fun manifestRegistersTimeChangeReceiverAndJobService() {
+        val pm = context.packageManager
+        val receiverComponent = ComponentName(context, BellTimeChangeReceiver::class.java)
+        val receiverInfo = pm.getReceiverInfo(receiverComponent, 0)
+        assertFalse(receiverInfo.exported)
+
+        for (action in listOf(Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED)) {
+            val matches = pm.queryBroadcastReceivers(Intent(action).setPackage(context.packageName), 0)
+            assertTrue(
+                "Expected BellTimeChangeReceiver for $action",
+                matches.any { it.activityInfo.name == BellTimeChangeReceiver::class.java.name }
+            )
+        }
+
+        val serviceComponent = ComponentName(context, BellTimeChangeJobService::class.java)
+        val serviceInfo = pm.getServiceInfo(serviceComponent, 0)
+        assertFalse(serviceInfo.exported)
+        assertEquals(JobService.PERMISSION_BIND, serviceInfo.permission)
+    }
+
     private class InterruptedRegistration : RuntimeException()
 
     private class TestAlarms : AlarmScheduler {
@@ -713,12 +990,14 @@ class BellRepositoryTest {
         var accept = true
         var permission = true
         var interruptRegistration = false
+        var onSchedule: ((Long, Long) -> Unit)? = null
 
         override fun canSchedule() = permission
 
         override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): Boolean {
             if (!accept || !permission) return false
             active[id to revision] = triggerAtMillis
+            onSchedule?.invoke(id, revision)
             if (interruptRegistration) {
                 interruptRegistration = false
                 throw InterruptedRegistration()

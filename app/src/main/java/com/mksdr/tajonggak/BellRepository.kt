@@ -2,9 +2,12 @@ package com.mksdr.tajonggak
 
 import java.time.DayOfWeek
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZonedDateTime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -141,6 +144,70 @@ internal class BellRepository(
             }
             reconciled.id.takeIf { reconciled.scheduleFailed && !alarms.canSchedule() }
         }
+    }
+
+    // Recalculate active alarms from wall-clock rules when system time or time zone changes.
+    // Acquire the mutation lock per bell so durable background jobs can stop and resume cleanly.
+    suspend fun recalculateForTimeChange() {
+        val bellIds = changes.withLock { withContext(Dispatchers.IO) { dao.enabled().map { it.id } } }
+        for (id in bellIds) {
+            currentCoroutineContext().ensureActive()
+            change {
+                val bell = dao.find(id)?.takeIf { it.isEnabled } ?: return@change
+                recalculateBell(bell)
+            }
+        }
+    }
+
+    private suspend fun recalculateBell(bell: BellEntity) {
+        // The service handles this occurrence and any attempt to schedule its successor.
+        if (BellDelivery(bell.id, bell.revision) in queuedDeliveries) return
+
+        val currentNow = now()
+        val currentTime = currentNow.toInstant().toEpochMilli()
+        val trigger = checkNotNull(bell.triggerAtMillis)
+        val withinDeliveryWindow =
+            trigger <= currentTime && currentTime - trigger < DELIVERY_WINDOW_MILLIS
+        if (withinDeliveryWindow && bell.matchesLocalSchedule(trigger, currentNow.zone)) {
+            return
+        }
+
+        // Retire one-time bells whose stored trigger instant has already elapsed; still-future
+        // one-time bells (trigger > currentTime) are recalculated to the next local occurrence.
+        if (bell.daysMask == 0 && trigger <= currentTime) {
+            disable(bell)
+            return
+        }
+
+        val recalculated = bell.toItem().nextTrigger(currentNow).toInstant().toEpochMilli()
+        if (!alarms.canSchedule()) {
+            // Leave permission recovery to the UI, but cancel stale alarms and update the target.
+            if (recalculated != trigger) {
+                dao.update(
+                    bell.copy(
+                        triggerAtMillis = recalculated,
+                        revision = bell.revision + 1,
+                        scheduleFailed = false
+                    )
+                )
+            }
+            alarms.cancel(bell.id, bell.revision)
+            return
+        }
+
+        if (recalculated == trigger) {
+            rearm(bell, trigger)
+        } else {
+            register(bell, currentNow)
+        }
+    }
+
+    private fun BellEntity.matchesLocalSchedule(triggerAtMillis: Long, zone: ZoneId): Boolean {
+        val triggerTime = Instant.ofEpochMilli(triggerAtMillis).atZone(zone)
+        val selectedDays = daysMask.toDays()
+        if (selectedDays.isNotEmpty() && triggerTime.dayOfWeek !in selectedDays) return false
+        return triggerTime.toLocalDate().atTime(hour, minute).atZone(zone)
+            .toInstant().toEpochMilli() == triggerAtMillis
     }
 
     // Reuse the stored occurrence so that a second request replaces the same PendingIntent.
