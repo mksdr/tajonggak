@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -31,6 +32,8 @@ class BellReceiver : BroadcastReceiver() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 handOff(app, intent, app.repository, receivedAtMillis)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 Log.e("BellReceiver", "종소리를 처리하지 못했습니다.", error)
             } finally {
@@ -55,9 +58,17 @@ class BellReceiver : BroadcastReceiver() {
             try {
                 checkNotNull(context.startForegroundService(request))
                 return
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (error: IllegalStateException) {
-                if (attempt == 1) throw error
+                if (attempt == 1) {
+                    repository.failDelivery(id, revision)
+                    throw error
+                }
                 delay(500)
+            } catch (error: SecurityException) {
+                repository.failDelivery(id, revision)
+                throw error
             }
         }
     }

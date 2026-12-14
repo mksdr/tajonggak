@@ -437,6 +437,257 @@ class BellRepositoryTest {
         assertEquals(listOf(bell.id), repository.reconcile())
     }
 
+    @Test
+    fun failedServiceStartTwiceAdvancesRepeatingBellWithoutInfiniteRetry() = runBlocking {
+        val id = repository.add("월요일", 8, 0, setOf(DayOfWeek.MONDAY)).id
+        val initial = checkNotNull(db.bells().find(id))
+        val incoming = Intent().setData("bell://${context.packageName}/$id/${initial.revision}".toUri())
+        val requests = mutableListOf<Intent>()
+        val serviceContext = object : ContextWrapper(context) {
+            override fun startForegroundService(service: Intent): ComponentName? {
+                requests += service
+                throw IllegalStateException("Background FGS start denied")
+            }
+        }
+        alarms.active.remove(id to initial.revision)
+        now = now.plusMinutes(1)
+        val receivedAtMillis = now.toInstant().toEpochMilli()
+
+        var failed = false
+        try {
+            BellReceiver().handOff(serviceContext, incoming, repository, receivedAtMillis)
+        } catch (_: IllegalStateException) {
+            failed = true
+        }
+        assertTrue(failed)
+        assertEquals(2, requests.size)
+
+        reopen()
+        val next = checkNotNull(db.bells().find(id))
+        assertTrue(next.isEnabled)
+        assertFalse(next.scheduleFailed)
+        assertTrue(next.revision > initial.revision)
+        assertEquals(now.plusWeeks(1).toInstant().toEpochMilli(), next.triggerAtMillis)
+        assertEquals(mapOf((id to next.revision) to next.triggerAtMillis), alarms.active)
+        assertFalse(repository.isCurrent(id, initial.revision))
+        assertFalse(repository.consume(id, initial.revision))
+
+        BellReceiver().handOff(serviceContext, incoming, repository, receivedAtMillis)
+        assertEquals(2, requests.size)
+    }
+
+    @Test
+    fun failedServiceStartTwiceWhenNextScheduleFailsRecordsFailureState() = runBlocking {
+        val id = repository.add("월요일", 8, 0, setOf(DayOfWeek.MONDAY)).id
+        val initial = checkNotNull(db.bells().find(id))
+        val incoming = Intent().setData("bell://${context.packageName}/$id/${initial.revision}".toUri())
+        val requests = mutableListOf<Intent>()
+        val serviceContext = object : ContextWrapper(context) {
+            override fun startForegroundService(service: Intent): ComponentName? {
+                requests += service
+                throw IllegalStateException("Background FGS start denied")
+            }
+        }
+        alarms.active.remove(id to initial.revision)
+        alarms.accept = false
+        now = now.plusMinutes(1)
+        val receivedAtMillis = now.toInstant().toEpochMilli()
+
+        var failed = false
+        try {
+            BellReceiver().handOff(serviceContext, incoming, repository, receivedAtMillis)
+        } catch (_: IllegalStateException) {
+            failed = true
+        }
+        assertTrue(failed)
+        assertEquals(2, requests.size)
+
+        reopen()
+        val saved = checkNotNull(db.bells().find(id))
+        assertFalse(saved.isEnabled)
+        assertTrue(saved.scheduleFailed)
+        assertNull(saved.triggerAtMillis)
+        assertTrue(saved.revision > initial.revision)
+        assertTrue(alarms.active.isEmpty())
+        assertFalse(repository.isCurrent(id, initial.revision))
+        assertFalse(repository.consume(id, initial.revision))
+    }
+
+    @Test
+    fun failedServiceStartTwiceRetiresOneTimeBellWithoutRearming() = runBlocking {
+        val id = repository.add("한 번", 8, 0, emptySet()).id
+        val initial = checkNotNull(db.bells().find(id))
+        val incoming = Intent().setData("bell://${context.packageName}/$id/${initial.revision}".toUri())
+        val requests = mutableListOf<Intent>()
+        val serviceContext = object : ContextWrapper(context) {
+            override fun startForegroundService(service: Intent): ComponentName? {
+                requests += service
+                throw IllegalStateException("Background FGS start denied")
+            }
+        }
+        alarms.active.remove(id to initial.revision)
+        now = now.plusMinutes(1)
+        val receivedAtMillis = now.toInstant().toEpochMilli()
+
+        var failed = false
+        try {
+            BellReceiver().handOff(serviceContext, incoming, repository, receivedAtMillis)
+        } catch (_: IllegalStateException) {
+            failed = true
+        }
+        assertTrue(failed)
+        assertEquals(2, requests.size)
+
+        reopen()
+        val retired = checkNotNull(db.bells().find(id))
+        assertFalse(retired.isEnabled)
+        assertFalse(retired.scheduleFailed)
+        assertNull(retired.triggerAtMillis)
+        assertTrue(alarms.active.isEmpty())
+        assertFalse(repository.isCurrent(id, initial.revision))
+        assertFalse(repository.consume(id, initial.revision))
+
+        BellReceiver().handOff(serviceContext, incoming, repository, receivedAtMillis)
+        assertEquals(2, requests.size)
+    }
+
+    @Test
+    fun earlyFailedServiceStartTwiceAdvancesPastFailedOccurrence() = runBlocking {
+        val id = repository.add("매일", 8, 0, DayOfWeek.values().toSet()).id
+        val initial = checkNotNull(db.bells().find(id))
+        val trigger = now.plusMinutes(1)
+        val incoming = Intent().setData("bell://${context.packageName}/$id/${initial.revision}".toUri())
+        val requests = mutableListOf<Intent>()
+        val serviceContext = object : ContextWrapper(context) {
+            override fun startForegroundService(service: Intent): ComponentName? {
+                requests += service
+                throw IllegalStateException("Background FGS start denied")
+            }
+        }
+        alarms.active.remove(id to initial.revision)
+        now = trigger.minusSeconds(1)
+        val receivedAtMillis = now.toInstant().toEpochMilli()
+
+        var failed = false
+        try {
+            BellReceiver().handOff(serviceContext, incoming, repository, receivedAtMillis)
+        } catch (_: IllegalStateException) {
+            failed = true
+        }
+        assertTrue(failed)
+        assertEquals(2, requests.size)
+
+        reopen()
+        val next = checkNotNull(db.bells().find(id))
+        assertTrue(next.isEnabled)
+        assertFalse(next.scheduleFailed)
+        assertTrue(next.revision > initial.revision)
+        assertEquals(trigger.plusDays(1).toInstant().toEpochMilli(), next.triggerAtMillis)
+        assertEquals(mapOf((id to next.revision) to next.triggerAtMillis), alarms.active)
+    }
+
+    @Test
+    fun failedServiceStartDoesNotOverwriteConcurrentEdit() = runBlocking {
+        val id = repository.add("수정 전", 8, 0, setOf(DayOfWeek.MONDAY)).id
+        val initial = checkNotNull(db.bells().find(id))
+        val incoming = Intent().setData("bell://${context.packageName}/$id/${initial.revision}".toUri())
+        val requests = mutableListOf<Intent>()
+        val serviceContext = object : ContextWrapper(context) {
+            override fun startForegroundService(service: Intent): ComponentName? {
+                requests += service
+                if (requests.size == 2) {
+                    // Simulate a user edit racing between isCurrent() and failDelivery().
+                    runBlocking {
+                        repository.update(id, "수정 후", 9, 30, setOf(DayOfWeek.TUESDAY))
+                    }
+                }
+                throw IllegalStateException("Background FGS start denied")
+            }
+        }
+        now = now.plusMinutes(1)
+        val receivedAtMillis = now.toInstant().toEpochMilli()
+
+        var failed = false
+        try {
+            BellReceiver().handOff(serviceContext, incoming, repository, receivedAtMillis)
+        } catch (_: IllegalStateException) {
+            failed = true
+        }
+        assertTrue(failed)
+        assertEquals(2, requests.size)
+
+        reopen()
+        val edited = checkNotNull(db.bells().find(id))
+        assertEquals("수정 후", edited.name)
+        assertEquals(9, edited.hour)
+        assertEquals(30, edited.minute)
+        assertTrue(edited.isEnabled)
+        assertEquals(mapOf((id to edited.revision) to edited.triggerAtMillis), alarms.active)
+    }
+
+    @Test
+    fun securityExceptionDuringStartRetiresDeliveryWithoutRetry() = runBlocking {
+        val id = repository.add("월요일", 8, 0, setOf(DayOfWeek.MONDAY)).id
+        val initial = checkNotNull(db.bells().find(id))
+        val incoming = Intent().setData("bell://${context.packageName}/$id/${initial.revision}".toUri())
+        val requests = mutableListOf<Intent>()
+        val serviceContext = object : ContextWrapper(context) {
+            override fun startForegroundService(service: Intent): ComponentName? {
+                requests += service
+                throw SecurityException("Service start not permitted")
+            }
+        }
+        alarms.active.remove(id to initial.revision)
+        now = now.plusMinutes(1)
+        val receivedAtMillis = now.toInstant().toEpochMilli()
+
+        var failed = false
+        try {
+            BellReceiver().handOff(serviceContext, incoming, repository, receivedAtMillis)
+        } catch (_: SecurityException) {
+            failed = true
+        }
+        assertTrue(failed)
+        assertEquals(1, requests.size)
+
+        reopen()
+        val next = checkNotNull(db.bells().find(id))
+        assertTrue(next.isEnabled)
+        assertFalse(next.scheduleFailed)
+        assertTrue(next.revision > initial.revision)
+        assertEquals(now.plusWeeks(1).toInstant().toEpochMilli(), next.triggerAtMillis)
+        assertEquals(mapOf((id to next.revision) to next.triggerAtMillis), alarms.active)
+    }
+
+    @Test
+    fun failedDuplicateDeliveryDoesNotRetireAlreadyQueuedPlayback() = runBlocking {
+        val id = repository.add("재생 대기 중", 8, 0, setOf(DayOfWeek.MONDAY)).id
+        val initial = checkNotNull(db.bells().find(id))
+        val delivery = BellDelivery(id, initial.revision)
+        val incoming = Intent().setData("bell://${context.packageName}/$id/${initial.revision}".toUri())
+        val serviceContext = object : ContextWrapper(context) {
+            override fun startForegroundService(service: Intent): ComponentName? {
+                throw IllegalStateException("Background FGS start denied")
+            }
+        }
+        alarms.active.remove(id to initial.revision)
+        now = now.plusMinutes(1)
+        val receivedAtMillis = now.toInstant().toEpochMilli()
+
+        repository.withQueuedDelivery(delivery) {
+            var failed = false
+            try {
+                BellReceiver().handOff(serviceContext, incoming, repository, receivedAtMillis)
+            } catch (_: IllegalStateException) {
+                failed = true
+            }
+            assertTrue(failed)
+            assertEquals(initial, db.bells().find(id))
+            assertTrue(repository.consume(id, initial.revision, receivedAtMillis))
+            assertFalse(repository.consume(id, initial.revision, receivedAtMillis))
+        }
+    }
+
     private class InterruptedRegistration : RuntimeException()
 
     private class TestAlarms : AlarmScheduler {

@@ -1,6 +1,7 @@
 package com.mksdr.tajonggak
 
 import java.time.DayOfWeek
+import java.time.Instant
 import java.time.ZonedDateTime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -100,6 +101,18 @@ internal class BellRepository(
         receivedAt - trigger < DELIVERY_WINDOW_MILLIS
     }
 
+    // Retire a delivery that could not start playback without re-arming the failed occurrence.
+    suspend fun failDelivery(id: Long, revision: Long): Unit = change {
+        // Another broadcast may already be queued in the playback service for this occurrence.
+        if (BellDelivery(id, revision) in queuedDeliveries) return@change
+        val bell = current(id, revision) ?: return@change
+        val trigger = bell.triggerAtMillis ?: return@change
+        val currentNow = now()
+        val triggerTime = Instant.ofEpochMilli(trigger).atZone(currentNow.zone)
+        val after = if (currentNow.isAfter(triggerTime)) currentNow else triggerTime
+        advance(bell, after)
+    }
+
     suspend fun reconcile(afterBoot: Boolean = false): List<Long> = change {
         val currentTime = now().toInstant().toEpochMilli()
         dao.enabled().mapNotNull { bell ->
@@ -127,11 +140,11 @@ internal class BellRepository(
     private suspend fun rearm(bell: BellEntity, trigger: Long): BellEntity =
         if (alarms.schedule(bell.id, bell.revision, trigger)) bell else disable(bell, failed = true)
 
-    private suspend fun advance(bell: BellEntity): BellEntity =
-        if (bell.daysMask == 0) disable(bell) else register(bell)
+    private suspend fun advance(bell: BellEntity, after: ZonedDateTime = now()): BellEntity =
+        if (bell.daysMask == 0) disable(bell) else register(bell, after)
 
-    private suspend fun register(bell: BellEntity): BellEntity {
-        val trigger = bell.toItem().nextTrigger(now()).toInstant().toEpochMilli()
+    private suspend fun register(bell: BellEntity, after: ZonedDateTime = now()): BellEntity {
+        val trigger = bell.toItem().nextTrigger(after).toInstant().toEpochMilli()
         val next = bell.copy(
             isEnabled = true, triggerAtMillis = trigger, revision = bell.revision + 1,
             scheduleFailed = false
