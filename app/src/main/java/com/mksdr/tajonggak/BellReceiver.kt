@@ -9,6 +9,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+internal const val BELL_RECEIVED_AT_MILLIS = "com.mksdr.tajonggak.extra.BELL_RECEIVED_AT_MILLIS"
+
 internal data class BellDelivery(val id: Long, val revision: Long)
 
 internal fun Intent.deliveryFor(packageName: String): BellDelivery? {
@@ -23,11 +25,12 @@ internal fun Intent.deliveryFor(packageName: String): BellDelivery? {
 
 class BellReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        val receivedAtMillis = System.currentTimeMillis()
         val app = context.applicationContext as BellApplication
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                handOff(app, intent, app.repository)
+                handOff(app, intent, app.repository, receivedAtMillis)
             } catch (error: Exception) {
                 Log.e("BellReceiver", "종소리를 처리하지 못했습니다.", error)
             } finally {
@@ -36,9 +39,16 @@ class BellReceiver : BroadcastReceiver() {
         }
     }
 
-    internal suspend fun handOff(context: Context, intent: Intent, repository: BellRepository) {
+    internal suspend fun handOff(
+        context: Context,
+        intent: Intent,
+        repository: BellRepository,
+        receivedAtMillis: Long
+    ) {
         val (id, revision) = intent.deliveryFor(context.packageName) ?: return
-        val request = Intent(context, BellPlaybackService::class.java).setData(intent.data)
+        val request = Intent(context, BellPlaybackService::class.java)
+            .setData(intent.data)
+            .putExtra(BELL_RECEIVED_AT_MILLIS, receivedAtMillis)
         // An alarm broadcast is one-shot. Retry a transient rejection once while goAsync is active.
         repeat(2) { attempt ->
             if (!repository.isCurrent(id, revision)) return

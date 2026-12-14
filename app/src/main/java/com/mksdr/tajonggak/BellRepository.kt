@@ -22,6 +22,7 @@ internal class BellRepository(
         .map { rows -> rows.map { it.toItem() } }
         .distinctUntilChanged()
     private val changes = Mutex()
+    private val queuedDeliveries = mutableListOf<BellDelivery>()
 
     // The UI and receiver share this lock. Once started, finish both sides even if the UI closes.
     private suspend fun <T> change(block: suspend () -> T): T =
@@ -70,20 +71,33 @@ internal class BellRepository(
         current(id, revision) != null
     }
 
+    // Keep screen reconciliation from retiring a delivery that is waiting for playback.
+    suspend fun withQueuedDelivery(delivery: BellDelivery, play: suspend () -> Unit) {
+        changes.withLock { queuedDeliveries.add(delivery) }
+        try {
+            play()
+        } finally {
+            withContext(NonCancellable) {
+                changes.withLock { queuedDeliveries.remove(delivery) }
+            }
+        }
+    }
+
     // Recheck inside the mutation lock. A queued delivery may have been edited or cancelled.
-    suspend fun consume(id: Long, revision: Long): Boolean = change {
+    suspend fun consume(id: Long, revision: Long, receivedAtMillis: Long? = null): Boolean = change {
         val bell = current(id, revision) ?: return@change false
         val trigger = bell.triggerAtMillis ?: return@change false
         val currentTime = now().toInstant().toEpochMilli()
-        if (currentTime < trigger) {
-            // The one-shot alarm already fired, even if the clock moved back before playback.
+        val receivedAt = receivedAtMillis ?: currentTime
+        if (receivedAt < trigger || currentTime < trigger) {
+            // An early broadcast or a backward clock change needs the same occurrence re-armed.
             rearm(bell, trigger)
             return@change false
         }
 
         // A missed occurrence still needs to be retired, even when it is too late to play.
         advance(bell)
-        currentTime - trigger < DELIVERY_WINDOW_MILLIS
+        receivedAt - trigger < DELIVERY_WINDOW_MILLIS
     }
 
     suspend fun reconcile(afterBoot: Boolean = false): List<Long> = change {
@@ -96,6 +110,7 @@ internal class BellRepository(
             val trigger = checkNotNull(bell.triggerAtMillis)
             val reconciled = when {
                 !canSchedule -> disable(bell, failed = true)
+                BellDelivery(bell.id, bell.revision) in queuedDeliveries -> bell
                 trigger > currentTime -> rearm(bell, trigger)
                 currentTime - trigger >= DELIVERY_WINDOW_MILLIS -> advance(bell)
                 // After boot, even an occurrence within the delivery window needs a new alarm.

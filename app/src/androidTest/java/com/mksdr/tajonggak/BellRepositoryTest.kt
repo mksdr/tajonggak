@@ -126,11 +126,13 @@ class BellRepositoryTest {
             }
         }
         now = now.plusMinutes(1)
-        BellReceiver().handOff(serviceContext, incoming, repository)
+        val receivedAtMillis = now.toInstant().toEpochMilli()
+        BellReceiver().handOff(serviceContext, incoming, repository, receivedAtMillis)
         assertEquals(2, requests.size)
         requests.forEach {
             assertEquals(BellPlaybackService::class.java.name, it.component?.className)
             assertEquals(incoming.data, it.data)
+            assertEquals(receivedAtMillis, it.getLongExtra(BELL_RECEIVED_AT_MILLIS, 0L))
         }
         reopen()
         assertEquals(initial, db.bells().find(id))
@@ -152,14 +154,35 @@ class BellRepositoryTest {
             }
         }
         now = now.plusMinutes(1)
+        val receivedAtMillis = now.toInstant().toEpochMilli()
         val receiver = BellReceiver()
-        receiver.handOff(serviceContext, incoming, repository)
+        receiver.handOff(serviceContext, incoming, repository, receivedAtMillis)
         assertEquals(initial, db.bells().find(id))
         val delivery = checkNotNull(requests.single().deliveryFor(context.packageName))
-        repository.setEnabled(id, false)
-        assertFalse(repository.consume(delivery.id, delivery.revision))
-        receiver.handOff(serviceContext, incoming, repository)
+        repository.withQueuedDelivery(delivery) {
+            repository.setEnabled(id, false)
+            assertFalse(repository.consume(delivery.id, delivery.revision, receivedAtMillis))
+        }
+        receiver.handOff(serviceContext, incoming, repository, receivedAtMillis)
         assertEquals(1, requests.size)
+        assertTrue(alarms.active.isEmpty())
+    }
+
+    @Test
+    fun timelyDeliveryRemainsPlayableAfterWaitingPastTheDeliveryWindow() = runBlocking {
+        val id = repository.add("대기 중", 8, 0, emptySet()).id
+        val revision = alarms.active.keys.single().second
+        val delivery = BellDelivery(id, revision)
+        now = now.plusMinutes(1)
+        val receivedAtMillis = now.toInstant().toEpochMilli()
+
+        repository.withQueuedDelivery(delivery) {
+            now = now.plusSeconds(61)
+            repository.reconcile()
+            assertTrue(repository.isCurrent(id, revision))
+            assertTrue(repository.consume(id, revision, receivedAtMillis))
+            assertFalse(repository.consume(id, revision, receivedAtMillis))
+        }
         assertTrue(alarms.active.isEmpty())
     }
 

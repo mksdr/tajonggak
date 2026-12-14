@@ -38,14 +38,21 @@ class BellPlaybackService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val startedAtMillis = System.currentTimeMillis()
+        val restarted = flags and (START_FLAG_REDELIVERY or START_FLAG_RETRY) != 0
+        // After a restart, check whether the delivery is still timely when it re-enters the queue.
+        val receivedAtMillis = if (restarted) startedAtMillis else
+            intent?.getLongExtra(BELL_RECEIVED_AT_MILLIS, startedAtMillis) ?: startedAtMillis
+
         scope.launch {
             try {
-                // Accept deliveries in order, after startForeground has succeeded.
-                playback.withLock {
-                    val (id, revision) = intent?.deliveryFor(packageName) ?: return@withLock
-                    val repository = (application as BellApplication).repository
-                    if (repository.consume(id, revision)) {
-                        withContext(Dispatchers.IO) { playBell() }
+                val delivery = intent?.deliveryFor(packageName) ?: return@launch
+                val repository = (application as BellApplication).repository
+                repository.withQueuedDelivery(delivery) {
+                    playback.withLock {
+                        if (repository.consume(delivery.id, delivery.revision, receivedAtMillis)) {
+                            withContext(Dispatchers.IO) { playBell() }
+                        }
                     }
                 }
             } catch (cancelled: CancellationException) {
