@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">타종각 정면 기와지붕 아이콘</title>
+  <defs>
+    <path id="roof"
+          d="M79 42h98c11 23 36 52 55 50q5 0 8-3c-1 10-10 17-23 21
+             -15 5-32 6-51 6H90c-19 0-36-1-51-6-13-4-22-11-23-21
+             q3 3 8 3c19 2 44-27 55-50Z"/>
+    <clipPath id="tiles">
+      <use xlink:href="#roof"/>
+    </clipPath>
+    <linearGradient id="blue-tiles" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#DFEBF5"/>
+      <stop offset="1" stop-color="#A6BFD9"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#F8DEA3"/>
+      <stop offset="1" stop-color="#DEAA65"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Centered bell and sound waves -->
+  <g transform="translate(3 0)">
+    <path d="M119 117v20q0 6 6 6t6-6v-21" fill="#C08354"/>
+    <path d="M125 134c20 0 30 13 31 30l1 10c1 6 4 11 10 16
+             4 4 2 10-4 10H87c-6 0-8-6-4-10 6-5 9-10 10-16l1-10
+             c1-17 11-30 31-30Z"
+          fill="url(#gold)" stroke="#B68051" stroke-width="3.5" stroke-linejoin="round"/>
+    <path d="M102 160c2-9 7-15 14-18M94 189h62" fill="none" stroke="#FFF0C8"
+          stroke-width="3.5" stroke-linecap="round"/>
+    <path d="M120 200h10v9q0 6-5 6t-5-6Z" fill="#B68051"/>
+    <circle cx="125" cy="213" r="7.5" fill="#E7B474" stroke="#B68051" stroke-width="3"/>
+    <path d="M74 147a23 23 0 0 0 0 31m-16-43a41 41 0 0 0 0 55
+             m118-43a23 23 0 0 1 0 31m16-43a41 41 0 0 1 0 55"
+          fill="none" stroke="#7897B6" stroke-width="8" stroke-linecap="round"/>
+  </g>
+
+  <!-- The wooden fascia follows the eaves into a level center. -->
+  <path d="M22 99c22 12 49 12 67 12h78c18 0 45 0 67-12
+           -5 17-34 27-65 28H87c-31-1-60-11-65-28Z"
+        fill="#D89D7F" stroke="#B78369" stroke-width="3.5" stroke-linejoin="round"/>
+  <path d="M49 115q19 7 43 7h72q24 0 43-7" fill="none" stroke="#F9DDBE"
+        stroke-width="3" stroke-linecap="round"/>
+
+  <!-- Staggered tile courses rise slightly toward each roof corner. -->
+  <use xlink:href="#roof" fill="url(#blue-tiles)"/>
+  <g clip-path="url(#tiles)">
+    <path d="M65 61q13 4 36 4h54q23 0 36-4l13 12q-21 5-43 5H95q-22 0-43-5Z
+             M35 86q24 7 56 7h74q32 0 56-7l15 9q-33 11-69 11H89q-36 0-69-11Z"
+          fill="#F2F7FC" opacity=".5"/>
+    <path d="M65 61q13 4 36 4h54q23 0 36-4M52 73q21 5 43 5h66q22 0 43-5
+             M35 86q24 7 56 7h74q32 0 56-7M20 95q33 11 69 11h78q36 0 69-11"
+          fill="none" stroke="#7998B8" stroke-width="3"/>
+    <path d="M99 48l-8 17m26-17-2 17m24-17 2 17m16-17 8 17
+             M80 64l-8 13m31-12-4 13m29-13v13m25-13 4 13m19-14 8 13
+             M63 76l-10 14m32-12-6 15m35-15-3 15m31-15 3 15m26-15 6 15m16-17 10 14
+             M47 89l-10 11m35-8-7 13m34-12-4 13m33-13v13m29-13 4 13m23-14 7 13m18-16 10 11"
+          fill="none" stroke="#7998B8" stroke-width="2.6" stroke-linecap="round"/>
+  </g>
+  <use xlink:href="#roof" fill="none" stroke="#6582A2" stroke-width="3.5"
+       stroke-linejoin="round"/>
+
+  <!-- Rounded tile ends and a straight ridge with curled tips. -->
+  <g fill="#D7E5F3" stroke="#6582A2" stroke-width="2.5">
+    <ellipse cx="28" cy="104" rx="5" ry="4" transform="rotate(24 28 104)"/>
+    <ellipse cx="46" cy="111" rx="5" ry="4" transform="rotate(14 46 111)"/>
+    <ellipse cx="66" cy="114" rx="5.5" ry="4"/>
+    <ellipse cx="86" cy="116" rx="5.5" ry="4"/>
+    <ellipse cx="107" cy="116" rx="5.5" ry="4"/>
+    <ellipse cx="128" cy="116" rx="5.5" ry="4"/>
+    <ellipse cx="149" cy="116" rx="5.5" ry="4"/>
+    <ellipse cx="170" cy="116" rx="5.5" ry="4"/>
+    <ellipse cx="190" cy="114" rx="5.5" ry="4"/>
+    <ellipse cx="210" cy="111" rx="5" ry="4" transform="rotate(-14 210 111)"/>
+    <ellipse cx="228" cy="104" rx="5" ry="4" transform="rotate(-24 228 104)"/>
+  </g>
+  <path d="M76 33q5 5 17 5h70q12 0 17-5c3-3 8 0 6 4-4 9-13 14-25 14H95
+           c-12 0-21-5-25-14-2-4 3-7 6-4Z"
+        fill="#A8C2DD" stroke="#6582A2" stroke-width="3.5" stroke-linejoin="round"/>
+  <path d="M78 40q7 4 17 4h66q10 0 17-4" fill="none" stroke="#ECF5FB"
+        stroke-width="2.7" stroke-linecap="round"/>
+</svg>
