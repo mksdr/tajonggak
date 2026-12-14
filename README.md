@@ -9,10 +9,10 @@
 
 - **종소리 등록 및 관리**: 이름, 24시간제 시각, 반복 요일을 설정해 종소리를 추가하고 스위치로 개별 활성/비활성화하거나 삭제할 수 있습니다.
 - **1회 및 매주 반복 지원**: 요일을 선택하지 않으면 가장 가까운 해당 시각에 한 번만 울린 뒤 자동으로 꺼지며, 요일을 선택하면 지정한 요일마다 매주 반복됩니다.
-- **Room 영속 저장 및 예약 정합성 관리**: 종소리 목록과 예약 상태(예약 시각, 리비전, 예약 실패 여부)를 Room 데이터베이스(`bells.db`)에 저장하고, 리비전 검증과 60초 재생 허용 창을 통해 조기 수신·지연 만료·중복 재생을 방지합니다.
+- **Room 영속 저장 및 예약 정합성 관리**: 종소리 목록과 예약 상태(예약 시각, 리비전, 예약 실패 사유·대기 시각)를 Room 데이터베이스(`bells.db`)에 저장하고, 리비전 검증과 60초 재생 허용 창을 통해 조기 수신·지연 만료·중복 재생을 방지합니다.
 - **Doze 대응 및 재부팅 복구**: `AlarmManager.setAlarmClock`을 사용해 Doze 모드에서도 정시에 종소리가 울리도록 예약하며, 기기 재부팅 시 `BOOT_COMPLETED`를 수신해 활성 종소리를 자동으로 재예약합니다.
 - **포그라운드 서비스 기반 5초 알람 재생**: 알람 수신 후 `mediaPlayback` 포그라운드 서비스(`BellPlaybackService`)로 재생을 인계해 기기의 기본 알람음(알람음을 불러올 수 없는 경우 기본 벨소리)을 알람 오디오 스트림(`USAGE_ALARM`)으로 5초간 재생한 뒤 자동 종료합니다.
-- **정확한 알람 권한 관리**: Android 13(API 33) 이상에서는 `USE_EXACT_ALARM`, Android 12/12L(API 31–32)에서는 `SCHEDULE_EXACT_ALARM` 권한을 사용하며, 권한이 없거나 회수된 경우 설정 화면 이동 다이얼로그와 실패 상태 안내를 통해 복구를 지원합니다.
+- **정확한 알람 권한 관리**: Android 8–11(권한 불필요), Android 12/12L(`SCHEDULE_EXACT_ALARM`), Android 13+(`USE_EXACT_ALARM`)의 버전별 동작을 구분해 처리합니다. 권한 부족으로 예약에 실패한 종소리와 사용자가 직접 비활성화한 종소리·권한 외 실패 종소리를 구분해 저장하고, 설정 복귀·화면 재개·`ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED` 브로드캐스트 수신 시 유효한 권한 부족 종소리만 안전하게 복구합니다.
 
 ## 기술 스택 및 요구 사양
 
@@ -50,8 +50,13 @@
 │       │       ├── BellDatabase.kt          # Room 데이터베이스 정의
 │       │       ├── BellRepository.kt        # 알람 예약·소비·실패 처리 및 상태 복구(reconcile)
 │       │       ├── BellScheduler.kt         # AlarmManager.setAlarmClock 예약/취소 및 다음 시각 계산
+│       │       ├── ExactAlarmAccess.kt      # Android 버전별 정확한 알람 권한 정책 및 설정 인텐트 생성
 │       │       ├── BellReceiver.kt          # 알람 수신 및 재생 서비스 인계
 │       │       ├── BellBootReceiver.kt      # 재부팅(BOOT_COMPLETED) 후 알람 복구
+│       │       ├── BellTimeChangeReceiver.kt # 시각·시간대 변경 브로드캐스트 수신
+│       │       ├── BellTimeChangeJobService.kt # 시각·시간대 변경 시 활성 예약 재계산 JobService
+│       │       ├── BellExactAlarmPermissionReceiver.kt # 정확한 알람 권한 변경 브로드캐스트 수신
+│       │       ├── BellExactAlarmPermissionJobService.kt # 권한 변경 후 백그라운드 복구 JobService
 │       │       ├── BellPlaybackService.kt   # mediaPlayback 포그라운드 서비스 기반 5초 재생
 │       │       └── ui/theme/                # Material 3 색상·타이포그래피·테마
 │       ├── test/                            # JVM 단위 테스트 (BellTimeTest, BellRepositoryUnitTest 등)

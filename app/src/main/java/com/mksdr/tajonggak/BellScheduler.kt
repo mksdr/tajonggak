@@ -18,9 +18,15 @@ internal fun BellItem.nextTrigger(now: ZonedDateTime): ZonedDateTime {
         .first { it.isAfter(now) }
 }
 
+internal enum class ScheduleResult {
+    SCHEDULED,
+    PERMISSION_DENIED,
+    FAILED
+}
+
 internal interface AlarmScheduler {
     fun canSchedule(): Boolean
-    fun schedule(id: Long, revision: Long, triggerAtMillis: Long): Boolean
+    fun schedule(id: Long, revision: Long, triggerAtMillis: Long): ScheduleResult
     fun cancel(id: Long, revision: Long)
 }
 
@@ -28,7 +34,8 @@ internal class BellScheduler(private val context: Context) : AlarmScheduler {
     private val alarms = context.getSystemService(AlarmManager::class.java)!!
 
     override fun canSchedule(): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarms.canScheduleExactAlarms()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) true
+        else alarms.canScheduleExactAlarms()
 
     // A distinct identity prevents an already dispatched intent from adopting a new revision.
     private fun operation(id: Long, revision: Long, flags: Int): PendingIntent? {
@@ -53,19 +60,23 @@ internal class BellScheduler(private val context: Context) : AlarmScheduler {
         )
     }
 
-    override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): Boolean {
-        if (!canSchedule()) return false
+    override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): ScheduleResult {
+        if (!canSchedule()) return ScheduleResult.PERMISSION_DENIED
         return try {
             val alarm = checkNotNull(operation(id, revision, 0))
             // Alarm clocks avoid Doze's 9-minute idle throttling that would exceed the 60s window.
             val info = AlarmManager.AlarmClockInfo(triggerAtMillis, showIntent())
             alarms.setAlarmClock(info, alarm)
-            true
+            ScheduleResult.SCHEDULED
+        } catch (error: SecurityException) {
+            Log.w("BellScheduler", "정확한 알람 권한이 없어 종소리를 예약하지 못했습니다.", error)
+            cancel(id, revision)
+            ScheduleResult.PERMISSION_DENIED
         } catch (error: RuntimeException) {
             // Permission can change during registration. The system also limits pending alarms.
             Log.w("BellScheduler", "종소리를 예약하지 못했습니다.", error)
             cancel(id, revision)
-            false
+            if (!canSchedule()) ScheduleResult.PERMISSION_DENIED else ScheduleResult.FAILED
         }
     }
 

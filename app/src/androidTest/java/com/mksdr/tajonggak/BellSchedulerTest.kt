@@ -54,7 +54,7 @@ class BellSchedulerTest {
             before == null || before.triggerTime > trigger
         )
         try {
-            assertTrue(scheduler.schedule(id, revision, trigger))
+            assertEquals(ScheduleResult.SCHEDULED, scheduler.schedule(id, revision, trigger))
             assertNotNull(findOperation(id, revision))
 
             val next = alarmManager.nextAlarmClock
@@ -86,8 +86,8 @@ class BellSchedulerTest {
             before == null || before.triggerTime > secondTrigger
         )
         try {
-            assertTrue(scheduler.schedule(firstId, revision, firstTrigger))
-            assertTrue(scheduler.schedule(secondId, revision, secondTrigger))
+            assertEquals(ScheduleResult.SCHEDULED, scheduler.schedule(firstId, revision, firstTrigger))
+            assertEquals(ScheduleResult.SCHEDULED, scheduler.schedule(secondId, revision, secondTrigger))
 
             val initialNext = alarmManager.nextAlarmClock
             assertNotNull("Expected first scheduled AlarmClockInfo", initialNext)

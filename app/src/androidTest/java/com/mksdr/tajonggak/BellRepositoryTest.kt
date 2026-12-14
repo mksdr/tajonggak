@@ -1,11 +1,13 @@
 package com.mksdr.tajonggak
 
+import android.app.AlarmManager
 import android.app.job.JobInfo
 import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
 import android.content.ContextWrapper
 import android.content.Intent
+import android.database.sqlite.SQLiteDatabase
 import android.os.Build
 import androidx.core.net.toUri
 import androidx.room.Room
@@ -43,7 +45,9 @@ class BellRepositoryTest {
 
     @Before
     fun open() {
-        db = Room.databaseBuilder(context, BellDatabase::class.java, file).build()
+        db = Room.databaseBuilder(context, BellDatabase::class.java, file)
+            .addMigrations(MIGRATION_1_2)
+            .build()
         repository = BellRepository(db.bells(), alarms) { now }
     }
 
@@ -203,13 +207,13 @@ class BellRepositoryTest {
 
         repository.withQueuedDelivery(BellDelivery(queued.id, revision)) {
             alarms.permission = false
-            assertEquals(listOf(future.id), repository.reconcile())
+            assertEquals(listOf(future.id), repository.reconcile().blockedIds)
             assertTrue(repository.consume(queued.id, revision, receivedAtMillis))
             assertFalse(repository.consume(queued.id, revision, receivedAtMillis))
         }
 
         assertEquals(
-            queued.copy(isEnabled = false, scheduleFailed = true),
+            queued.copy(isEnabled = false, failureReason = ScheduleFailureReason.PERMISSION_DENIED),
             db.bells().find(queued.id)?.toItem()
         )
         assertTrue(alarms.active.isEmpty())
@@ -299,7 +303,10 @@ class BellRepositoryTest {
         alarms.accept = false
         assertFalse(repository.consume(bell.id, revision))
         reopen()
-        assertEquals(bell.copy(isEnabled = false, scheduleFailed = true), repository.bells.first().single())
+        assertEquals(
+            bell.copy(isEnabled = false, failureReason = ScheduleFailureReason.SCHEDULER_ERROR),
+            repository.bells.first().single()
+        )
         assertNull(db.bells().find(bell.id)?.triggerAtMillis)
         assertTrue(alarms.active.isEmpty())
     }
@@ -323,7 +330,10 @@ class BellRepositoryTest {
         val days = setOf(DayOfWeek.MONDAY)
         alarms.accept = false
         val failed = repository.add("월요일", 8, 0, days)
-        assertEquals(BellItem(failed.id, "월요일", 8, 0, days, false, true), failed)
+        assertEquals(
+            BellItem(failed.id, "월요일", 8, 0, days, false, ScheduleFailureReason.SCHEDULER_ERROR),
+            failed
+        )
         reopen()
         alarms.accept = true
         repository.reconcile()
@@ -370,12 +380,15 @@ class BellRepositoryTest {
         alarms.accept = false
         val result = checkNotNull(repository.update(id, "수정 후", 9, 15, setOf(DayOfWeek.FRIDAY)))
         assertTrue(result.rescheduled)
-        assertEquals(BellItem(id, "수정 후", 9, 15, setOf(DayOfWeek.FRIDAY), false, true), result.bell)
+        assertEquals(
+            BellItem(id, "수정 후", 9, 15, setOf(DayOfWeek.FRIDAY), false, ScheduleFailureReason.SCHEDULER_ERROR),
+            result.bell
+        )
         reopen()
         assertFalse(repository.consume(id, revision))
         assertTrue(alarms.active.isEmpty())
         assertEquals(
-            BellItem(id, "수정 후", 9, 15, setOf(DayOfWeek.FRIDAY), false, true),
+            BellItem(id, "수정 후", 9, 15, setOf(DayOfWeek.FRIDAY), false, ScheduleFailureReason.SCHEDULER_ERROR),
             repository.bells.first().single()
         )
     }
@@ -388,7 +401,9 @@ class BellRepositoryTest {
 
         val result = checkNotNull(repository.update(id, " 수정 후 ", 14, 20, setOf(DayOfWeek.WEDNESDAY)))
 
-        val expected = BellItem(id, "수정 후", 14, 20, setOf(DayOfWeek.WEDNESDAY), false, false)
+        val expected = BellItem(
+            id, "수정 후", 14, 20, setOf(DayOfWeek.WEDNESDAY), false, ScheduleFailureReason.NONE
+        )
         assertEquals(BellUpdate(expected, rescheduled = false), result)
         assertTrue(alarms.active.isEmpty())
         reopen()
@@ -424,7 +439,9 @@ class BellRepositoryTest {
         alarms.permission = false
         repository.reconcile()
         assertTrue(alarms.active.isEmpty())
-        assertTrue(checkNotNull(db.bells().find(weekly.id)).scheduleFailed)
+        val blocked = checkNotNull(db.bells().find(weekly.id))
+        assertTrue(blocked.scheduleFailed)
+        assertEquals(ScheduleFailureReason.PERMISSION_DENIED, blocked.failureReason)
     }
 
     @Test
@@ -449,8 +466,10 @@ class BellRepositoryTest {
     }
 
     @Test
-    fun bootWithoutExactAlarmAccessLeavesPermissionRecoveryToTheScreen() = runBlocking {
+    fun bootWithoutExactAlarmAccessRecordsPermissionBlockedAndRecoversWhenGranted() = runBlocking {
         val bell = repository.add("아침", 8, 0, emptySet())
+        val disabled = repository.add("직접 끔", 8, 30, emptySet())
+        repository.setEnabled(disabled.id, false)
         alarms.active.clear()
         alarms.permission = false
         reopen()
@@ -458,8 +477,20 @@ class BellRepositoryTest {
         repository.reconcile(afterBoot = true)
 
         assertTrue(alarms.active.isEmpty())
-        assertEquals(bell, repository.bells.first().single())
-        assertEquals(listOf(bell.id), repository.reconcile())
+        assertEquals(
+            bell.copy(isEnabled = false, failureReason = ScheduleFailureReason.PERMISSION_DENIED),
+            db.bells().find(bell.id)?.toItem()
+        )
+        assertEquals(
+            disabled.copy(isEnabled = false, failureReason = ScheduleFailureReason.NONE),
+            db.bells().find(disabled.id)?.toItem()
+        )
+        assertEquals(listOf(bell.id), repository.reconcile().blockedIds)
+
+        alarms.permission = true
+        assertTrue(repository.reconcile(rearmInDeliveryWindow = true).blockedIds.isEmpty())
+        assertTrue(checkNotNull(db.bells().find(bell.id)).isEnabled)
+        assertFalse(checkNotNull(db.bells().find(disabled.id)).isEnabled)
     }
 
     @Test
@@ -983,6 +1014,211 @@ class BellRepositoryTest {
         assertEquals(JobService.PERMISSION_BIND, serviceInfo.permission)
     }
 
+    @Test
+    fun migration1To2PreservesActiveDisabledAndMapsLegacyFailureSafely() = runBlocking {
+        val migrationFile = "migration-test-${UUID.randomUUID()}.db"
+        val dbFile = context.getDatabasePath(migrationFile)
+        val futureTrigger = now.plusHours(1).toInstant().toEpochMilli()
+        try {
+            dbFile.parentFile?.mkdirs()
+            SQLiteDatabase.openOrCreateDatabase(dbFile, null).use { sqlite ->
+                sqlite.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `bells` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `hour` INTEGER NOT NULL,
+                        `minute` INTEGER NOT NULL,
+                        `daysMask` INTEGER NOT NULL,
+                        `isEnabled` INTEGER NOT NULL,
+                        `triggerAtMillis` INTEGER,
+                        `revision` INTEGER NOT NULL,
+                        `scheduleFailed` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                sqlite.execSQL(
+                    "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)"
+                )
+                sqlite.execSQL(
+                    "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '2a175936e8f640b5082240d130de8264')"
+                )
+                sqlite.execSQL(
+                    "INSERT INTO bells VALUES (1, '활성', 9, 0, 1, 1, $futureTrigger, 3, 0)"
+                )
+                sqlite.execSQL(
+                    "INSERT INTO bells VALUES (2, '직접 끔', 10, 0, 1, 0, NULL, 2, 0)"
+                )
+                sqlite.execSQL(
+                    "INSERT INTO bells VALUES (3, '기존 실패', 11, 0, 1, 0, NULL, 4, 1)"
+                )
+                sqlite.version = 1
+            }
+
+            val migratedDb = Room.databaseBuilder(context, BellDatabase::class.java, migrationFile)
+                .addMigrations(MIGRATION_1_2)
+                .build()
+            try {
+                val migratedAlarms = TestAlarms()
+                val migratedRepo = BellRepository(migratedDb.bells(), migratedAlarms) { now }
+
+                val active = checkNotNull(migratedDb.bells().find(1))
+                val disabled = checkNotNull(migratedDb.bells().find(2))
+                val legacyFailed = checkNotNull(migratedDb.bells().find(3))
+
+                assertTrue(active.isEnabled)
+                assertEquals(ScheduleFailureReason.NONE, active.failureReason)
+                assertEquals(futureTrigger, active.triggerAtMillis)
+                assertNull(active.pendingTriggerAtMillis)
+
+                assertFalse(disabled.isEnabled)
+                assertEquals(ScheduleFailureReason.NONE, disabled.failureReason)
+                assertNull(disabled.pendingTriggerAtMillis)
+
+                assertFalse(legacyFailed.isEnabled)
+                assertEquals(ScheduleFailureReason.SCHEDULER_ERROR, legacyFailed.failureReason)
+                assertNull(legacyFailed.pendingTriggerAtMillis)
+
+                // Permission recovery after migration must arm only the active bell, never disabled or legacy failure.
+                assertTrue(migratedRepo.reconcile(rearmInDeliveryWindow = true).blockedIds.isEmpty())
+                assertTrue(checkNotNull(migratedDb.bells().find(1)).isEnabled)
+                assertFalse(checkNotNull(migratedDb.bells().find(2)).isEnabled)
+                assertFalse(checkNotNull(migratedDb.bells().find(3)).isEnabled)
+                assertEquals(mapOf((1L to 3L) to futureTrigger), migratedAlarms.active)
+            } finally {
+                migratedDb.close()
+            }
+        } finally {
+            context.deleteDatabase(migrationFile)
+        }
+    }
+
+    @Test
+    fun exactAlarmPermissionReceiverAndJobServiceRecoverOnlyPermissionBlockedBells() = runBlocking {
+        val receiver = BellExactAlarmPermissionReceiver()
+        val jobService = BellExactAlarmPermissionJobService()
+        val finishCalls = CopyOnWriteArrayList<Boolean>()
+        var dispatchCount = 0
+        val enqueue: (android.content.Context) -> Boolean = {
+            dispatchCount += 1
+            true
+        }
+        val permissionAction = AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED
+        try {
+            // Ignored below Android 12 and for unrelated actions; dispatched on Android 12+.
+            assertFalse(receiver.dispatch(context, Intent(permissionAction), Build.VERSION_CODES.R, enqueue))
+            assertFalse(receiver.dispatch(context, Intent(Intent.ACTION_BOOT_COMPLETED), Build.VERSION_CODES.S, enqueue))
+            assertEquals(0, dispatchCount)
+            assertTrue(receiver.dispatch(context, Intent(permissionAction), Build.VERSION_CODES.S, enqueue))
+            assertTrue(receiver.dispatch(context, Intent(permissionAction), Build.VERSION_CODES.TIRAMISU, enqueue))
+            assertEquals(2, dispatchCount)
+
+            val activeRepeat = repository.add("활성 반복", 8, 0, setOf(DayOfWeek.MONDAY))
+            val manualDisabled = repository.add("직접 끔", 8, 30, setOf(DayOfWeek.MONDAY))
+            repository.setEnabled(manualDisabled.id, false)
+            alarms.accept = false
+            val schedulerError = repository.add("시스템 실패", 9, 0, setOf(DayOfWeek.MONDAY))
+            alarms.accept = true
+
+            // Revoke permission in Settings; add one more bell while revoked and expire a one-time bell.
+            val expiredOnce = repository.add("지날 1회", 8, 0, emptySet())
+            alarms.active.clear()
+            alarms.permission = false
+            val addedWhileRevoked = repository.add("권한 부족", 9, 30, setOf(DayOfWeek.TUESDAY))
+            repository.reconcile()
+
+            // Permission is later granted past 08:01 so expiredOnce must retire instead of rescheduling.
+            now = ZonedDateTime.parse("2026-12-14T08:02:00+09:00[Asia/Seoul]")
+            alarms.permission = true
+            assertTrue(jobService.startRecovery(repository) { finishCalls += it })
+            withTimeout(10_000) { jobService.awaitWork() }
+            reopen()
+
+            assertEquals(listOf(false), finishCalls.toList())
+            assertTrue(checkNotNull(db.bells().find(activeRepeat.id)).isEnabled)
+            assertTrue(checkNotNull(db.bells().find(addedWhileRevoked.id)).isEnabled)
+            assertFalse(checkNotNull(db.bells().find(expiredOnce.id)).isEnabled)
+            assertEquals(ScheduleFailureReason.NONE, checkNotNull(db.bells().find(expiredOnce.id)).failureReason)
+            assertFalse(checkNotNull(db.bells().find(manualDisabled.id)).isEnabled)
+            assertFalse(checkNotNull(db.bells().find(schedulerError.id)).isEnabled)
+            assertEquals(
+                ScheduleFailureReason.SCHEDULER_ERROR,
+                checkNotNull(db.bells().find(schedulerError.id)).failureReason
+            )
+            assertEquals(
+                setOf(
+                    activeRepeat.id to checkNotNull(db.bells().find(activeRepeat.id)).revision,
+                    addedWhileRevoked.id to checkNotNull(db.bells().find(addedWhileRevoked.id)).revision
+                ),
+                alarms.active.keys
+            )
+        } finally {
+            jobService.onDestroy()
+        }
+    }
+
+    @Test
+    fun exactAlarmPermissionJobServiceCoalescesFallsBackAndManifestRegistersComponents() {
+        val expectedService = ComponentName(context, BellExactAlarmPermissionJobService::class.java)
+        val pendingById = mutableMapOf<Int, JobInfo>()
+        repeat(3) {
+            assertTrue(BellExactAlarmPermissionJobService.enqueue(context) { info ->
+                pendingById[info.id] = info
+                JobScheduler.RESULT_SUCCESS
+            })
+        }
+        assertEquals(setOf(EXACT_ALARM_PERMISSION_JOB_ID), pendingById.keys)
+        val coalesced = pendingById.getValue(EXACT_ALARM_PERMISSION_JOB_ID)
+        assertEquals(expectedService, coalesced.service)
+        assertTrue(coalesced.isPersisted)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            assertTrue(coalesced.isExpedited)
+        } else {
+            assertEquals(0L, coalesced.maxExecutionDelayMillis)
+        }
+
+        val fallbackPending = mutableMapOf<Int, JobInfo>()
+        assertTrue(BellExactAlarmPermissionJobService.enqueue(context) { info ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && info.isExpedited) {
+                JobScheduler.RESULT_FAILURE
+            } else {
+                fallbackPending[info.id] = info
+                JobScheduler.RESULT_SUCCESS
+            }
+        })
+        val fallback = fallbackPending.getValue(EXACT_ALARM_PERMISSION_JOB_ID)
+        assertTrue(fallback.isPersisted)
+        assertEquals(0L, fallback.maxExecutionDelayMillis)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            assertFalse(fallback.isExpedited)
+        }
+
+        val scheduler = context.getSystemService(JobScheduler::class.java)!!
+        try {
+            scheduler.cancel(EXACT_ALARM_PERMISSION_JOB_ID)
+            assertTrue(BellExactAlarmPermissionJobService.enqueue(context))
+        } finally {
+            scheduler.cancel(EXACT_ALARM_PERMISSION_JOB_ID)
+        }
+
+        val pm = context.packageManager
+        val receiverComponent = ComponentName(context, BellExactAlarmPermissionReceiver::class.java)
+        val receiverInfo = pm.getReceiverInfo(receiverComponent, 0)
+        assertFalse(receiverInfo.exported)
+        val matches = pm.queryBroadcastReceivers(
+            Intent(AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED)
+                .setPackage(context.packageName),
+            0
+        )
+        assertTrue(
+            matches.any { it.activityInfo.name == BellExactAlarmPermissionReceiver::class.java.name }
+        )
+
+        val serviceInfo = pm.getServiceInfo(expectedService, 0)
+        assertFalse(serviceInfo.exported)
+        assertEquals(JobService.PERMISSION_BIND, serviceInfo.permission)
+    }
+
     private class InterruptedRegistration : RuntimeException()
 
     private class TestAlarms : AlarmScheduler {
@@ -994,15 +1230,16 @@ class BellRepositoryTest {
 
         override fun canSchedule() = permission
 
-        override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): Boolean {
-            if (!accept || !permission) return false
+        override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): ScheduleResult {
+            if (!permission) return ScheduleResult.PERMISSION_DENIED
+            if (!accept) return ScheduleResult.FAILED
             active[id to revision] = triggerAtMillis
             onSchedule?.invoke(id, revision)
             if (interruptRegistration) {
                 interruptRegistration = false
                 throw InterruptedRegistration()
             }
-            return true
+            return ScheduleResult.SCHEDULED
         }
 
         override fun cancel(id: Long, revision: Long) {

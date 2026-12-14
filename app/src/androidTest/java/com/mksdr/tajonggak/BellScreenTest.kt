@@ -194,4 +194,106 @@ class BellScreenTest {
             .performScrollTo()
             .assertIsNotEnabled()
     }
+
+    @Test
+    fun distinguishesPermissionDeniedFromManuallyDisabledAndSchedulerErrorBells() {
+        val manualDisabled = BellItem(
+            id = 1L,
+            name = "직접 끈 종",
+            hour = 8,
+            minute = 0,
+            selectedDays = setOf(DayOfWeek.MONDAY),
+            isEnabled = false,
+            failureReason = ScheduleFailureReason.NONE
+        )
+        val permissionBlocked = BellItem(
+            id = 2L,
+            name = "권한 대기 종",
+            hour = 9,
+            minute = 0,
+            selectedDays = setOf(DayOfWeek.TUESDAY),
+            isEnabled = false,
+            failureReason = ScheduleFailureReason.PERMISSION_DENIED
+        )
+        val schedulerFailed = BellItem(
+            id = 3L,
+            name = "시스템 실패 종",
+            hour = 10,
+            minute = 0,
+            selectedDays = setOf(DayOfWeek.WEDNESDAY),
+            isEnabled = false,
+            failureReason = ScheduleFailureReason.SCHEDULER_ERROR
+        )
+        val toggles = mutableListOf<Pair<Long, Boolean>>()
+        var settingsClicks = 0
+
+        compose.setContent {
+            타종각Theme {
+                BellScreen(
+                    bells = listOf(manualDisabled, permissionBlocked, schedulerFailed),
+                    needsAccess = false,
+                    onAdd = { _, _, _, _ -> },
+                    onUpdate = { _, _, _, _, _ -> },
+                    onToggle = { id, enabled -> toggles += id to enabled },
+                    onDelete = {},
+                    onSettings = { settingsClicks += 1 },
+                    onDismiss = {},
+                    permissionModel = ExactAlarmPermissionModel.SCHEDULE_EXACT_ALARM
+                )
+            }
+        }
+
+        // Inline banner appears for permission-blocked bells even when modal dialog is dismissed.
+        compose.onNodeWithText("정확한 알람 권한 대기 중").assertIsDisplayed()
+        compose.onNodeWithText("권한 설정").performClick()
+        assertEquals(1, settingsClicks)
+
+        // Distinct error messages for permission failure vs non-permission scheduler error.
+        compose.onNodeWithText("정확한 알람 권한이 없어 예약에 실패했습니다. 권한을 허용하면 다시 예약됩니다.")
+            .assertIsDisplayed()
+        compose.onNodeWithText("예약할 수 없어 종소리를 껐습니다. 다시 켜서 시도해 주세요.")
+            .assertIsDisplayed()
+
+        // Only the permission-blocked bell offers "예약 취소", which converts it to manually disabled.
+        compose.onNodeWithContentDescription("직접 끈 종 예약 취소").assertDoesNotExist()
+        compose.onNodeWithContentDescription("시스템 실패 종 예약 취소").assertDoesNotExist()
+        compose.onNodeWithContentDescription("권한 대기 종 예약 취소").performClick()
+        assertEquals(listOf(2L to false), toggles)
+    }
+
+    @Test
+    fun permissionDialogAdaptsCopyToAndroidPermissionModel() {
+        compose.setContent {
+            타종각Theme {
+                BellScreen(
+                    bells = listOf(
+                        BellItem(
+                            id = 1L,
+                            name = "아침",
+                            hour = 8,
+                            minute = 0,
+                            selectedDays = emptySet(),
+                            isEnabled = false,
+                            failureReason = ScheduleFailureReason.PERMISSION_DENIED
+                        )
+                    ),
+                    needsAccess = true,
+                    onAdd = { _, _, _, _ -> },
+                    onUpdate = { _, _, _, _, _ -> },
+                    onToggle = { _, _ -> },
+                    onDelete = {},
+                    onSettings = {},
+                    onDismiss = {},
+                    permissionModel = ExactAlarmPermissionModel.USE_EXACT_ALARM
+                )
+            }
+        }
+
+        compose.onNode(hasText("정확한 알람 권한이 필요합니다") and hasAnyAncestor(isDialog()))
+            .assertIsDisplayed()
+        compose.onNode(
+            hasText("기기 설정이나 정책으로 정확한 알람 예약이 제한되어 있습니다. 앱 설정을 확인해 주세요.") and
+                hasAnyAncestor(isDialog())
+        ).assertIsDisplayed()
+    }
 }
