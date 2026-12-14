@@ -187,6 +187,28 @@ class BellRepositoryTest {
     }
 
     @Test
+    fun permissionReconciliationPreservesQueuedDeliveryWhenNextScheduleFails() = runBlocking {
+        val queued = repository.add("재생 대기 중", 8, 0, setOf(DayOfWeek.MONDAY))
+        val future = repository.add("다음 알람", 8, 15, emptySet())
+        val revision = alarms.active.keys.single { it.first == queued.id }.second
+        now = now.plusMinutes(1)
+        val receivedAtMillis = now.toInstant().toEpochMilli()
+
+        repository.withQueuedDelivery(BellDelivery(queued.id, revision)) {
+            alarms.permission = false
+            assertEquals(listOf(future.id), repository.reconcile())
+            assertTrue(repository.consume(queued.id, revision, receivedAtMillis))
+            assertFalse(repository.consume(queued.id, revision, receivedAtMillis))
+        }
+
+        assertEquals(
+            queued.copy(isEnabled = false, scheduleFailed = true),
+            db.bells().find(queued.id)?.toItem()
+        )
+        assertTrue(alarms.active.isEmpty())
+    }
+
+    @Test
     fun oneTimeDeliveryAfterReopenIsConsumedOnlyOnce() = runBlocking {
         val id = repository.add("한 번", 8, 0, emptySet()).id
         val revision = alarms.active.keys.single().second

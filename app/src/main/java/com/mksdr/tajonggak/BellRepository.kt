@@ -103,6 +103,9 @@ internal class BellRepository(
     suspend fun reconcile(afterBoot: Boolean = false): List<Long> = change {
         val currentTime = now().toInstant().toEpochMilli()
         dao.enabled().mapNotNull { bell ->
+            // The service handles this occurrence and any attempt to schedule its successor.
+            if (BellDelivery(bell.id, bell.revision) in queuedDeliveries) return@mapNotNull null
+
             val canSchedule = alarms.canSchedule()
             // Leave permission recovery to the UI so it can show which bells need access.
             if (afterBoot && !canSchedule) return@mapNotNull null
@@ -110,7 +113,6 @@ internal class BellRepository(
             val trigger = checkNotNull(bell.triggerAtMillis)
             val reconciled = when {
                 !canSchedule -> disable(bell, failed = true)
-                BellDelivery(bell.id, bell.revision) in queuedDeliveries -> bell
                 trigger > currentTime -> rearm(bell, trigger)
                 currentTime - trigger >= DELIVERY_WINDOW_MILLIS -> advance(bell)
                 // After boot, even an occurrence within the delivery window needs a new alarm.
