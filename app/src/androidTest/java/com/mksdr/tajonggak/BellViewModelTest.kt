@@ -7,6 +7,7 @@ import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.time.DayOfWeek
+import java.time.ZonedDateTime
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
@@ -34,23 +35,24 @@ class BellViewModelTest {
         override fun canSchedule() = false
         override fun cancel(id: Long, revision: Long) = Unit
 
-        override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): Boolean {
+        override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): ScheduleResult {
             // Pause the IO worker until the next UI action has been submitted.
             attempted.complete(id)
             check(release.await(10, TimeUnit.SECONDS))
-            return false
+            return ScheduleResult.PERMISSION_DENIED
         }
     }
 
     private fun withViewModel(
         alarms: AlarmScheduler = denied,
+        now: () -> ZonedDateTime = { ZonedDateTime.now() },
         prepare: suspend (BellRepository) -> Unit = {},
         test: suspend BellViewModel.() -> Unit
     ) = runBlocking {
         try {
             withTimeout(15_000) {
                 withContext(Dispatchers.Main) {
-                    val repository = BellRepository(db.bells(), alarms)
+                    val repository = BellRepository(db.bells(), alarms, now)
                     prepare(repository)
                     val model = BellViewModel(app, SavedStateHandle(), repository)
                     try {
@@ -112,7 +114,8 @@ class BellViewModelTest {
         var access = true
         val alarms = object : AlarmScheduler {
             override fun canSchedule() = access
-            override fun schedule(id: Long, revision: Long, triggerAtMillis: Long) = access
+            override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): ScheduleResult =
+                if (access) ScheduleResult.SCHEDULED else ScheduleResult.PERMISSION_DENIED
             override fun cancel(id: Long, revision: Long) = Unit
         }
         val affected = mutableListOf<Long>()
@@ -151,10 +154,10 @@ class BellViewModelTest {
         val active = mutableMapOf<Pair<Long, Long>, Long>()
         val alarms = object : AlarmScheduler {
             override fun canSchedule() = access
-            override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): Boolean {
-                if (!access) return false
+            override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): ScheduleResult {
+                if (!access) return ScheduleResult.PERMISSION_DENIED
                 active[id to revision] = triggerAtMillis
-                return true
+                return ScheduleResult.SCHEDULED
             }
 
             override fun cancel(id: Long, revision: Long) {
@@ -209,15 +212,17 @@ class BellViewModelTest {
     }
 
     @Test
-    fun editDisabledBellWhenPermissionRevokedDoesNotPromptOrEnable() {
+    fun editDisabledBellWhenPermissionRevokedDoesNotPromptAndRecoveryRespectsFailureReason() {
         var access = true
+        var accept = true
         val active = mutableMapOf<Pair<Long, Long>, Long>()
         val alarms = object : AlarmScheduler {
             override fun canSchedule() = access
-            override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): Boolean {
-                if (!access) return false
+            override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): ScheduleResult {
+                if (!access) return ScheduleResult.PERMISSION_DENIED
+                if (!accept) return ScheduleResult.FAILED
                 active[id to revision] = triggerAtMillis
-                return true
+                return ScheduleResult.SCHEDULED
             }
 
             override fun cancel(id: Long, revision: Long) {
@@ -225,15 +230,20 @@ class BellViewModelTest {
             }
         }
         var disabledId = 0L
+        var schedulerErrorId = 0L
 
         withViewModel(alarms, prepare = { repository ->
             disabledId = repository.add("아침", 8, 0, setOf(DayOfWeek.MONDAY)).id
             repository.setEnabled(disabledId, false)
+            accept = false
+            schedulerErrorId = repository.add("시스템 실패", 8, 30, setOf(DayOfWeek.MONDAY)).id
+            accept = true
         }) {
             finishActions()
             access = false
 
             update(disabledId, "오후", 15, 0, setOf(DayOfWeek.WEDNESDAY))
+            update(schedulerErrorId, "수정된 시스템 실패", 16, 0, setOf(DayOfWeek.THURSDAY))
             finishActions()
 
             assertTrue(pendingIds.value.isEmpty())
@@ -244,32 +254,51 @@ class BellViewModelTest {
             assertEquals(0, editedDisabled.minute)
             assertEquals(setOf(DayOfWeek.WEDNESDAY).toDaysMask(), editedDisabled.daysMask)
             assertFalse(editedDisabled.isEnabled)
-            assertFalse(editedDisabled.scheduleFailed)
+            assertEquals(ScheduleFailureReason.NONE, editedDisabled.failureReason)
 
-            add("실패", 7, 0, emptySet())
+            add("권한 부족", 7, 0, emptySet())
+            add("권한 부족 후 취소", 7, 30, emptySet())
             finishActions()
-            val failedId = pendingIds.value.single()
+            val addedIds = pendingIds.value.toList()
+            assertEquals(2, addedIds.size)
+            val blockedId = addedIds[0]
+            val cancelledId = addedIds[1]
             dismissAccess()
 
-            update(failedId, "수정된 실패", 10, 30, setOf(DayOfWeek.FRIDAY))
+            // Explicitly cancel one permission-blocked bell; keep editing the other.
+            setEnabled(cancelledId, false)
+            update(blockedId, "수정된 권한 부족", 10, 30, setOf(DayOfWeek.FRIDAY))
             finishActions()
 
             assertTrue(pendingIds.value.isEmpty())
-            val editedFailed = checkNotNull(db.bells().find(failedId))
-            assertEquals("수정된 실패", editedFailed.name)
-            assertEquals(10, editedFailed.hour)
-            assertEquals(30, editedFailed.minute)
-            assertEquals(setOf(DayOfWeek.FRIDAY).toDaysMask(), editedFailed.daysMask)
-            assertFalse(editedFailed.isEnabled)
-            assertTrue(editedFailed.scheduleFailed)
+            val editedBlocked = checkNotNull(db.bells().find(blockedId))
+            assertEquals("수정된 권한 부족", editedBlocked.name)
+            assertEquals(10, editedBlocked.hour)
+            assertEquals(30, editedBlocked.minute)
+            assertEquals(setOf(DayOfWeek.FRIDAY).toDaysMask(), editedBlocked.daysMask)
+            assertFalse(editedBlocked.isEnabled)
+            assertEquals(ScheduleFailureReason.PERMISSION_DENIED, editedBlocked.failureReason)
+
+            val cancelled = checkNotNull(db.bells().find(cancelledId))
+            assertFalse(cancelled.isEnabled)
+            assertEquals(ScheduleFailureReason.NONE, cancelled.failureReason)
 
             access = true
             onSettingsResult()
             finishActions()
 
+            // Only the still permission-blocked bell recovers with its updated schedule.
             assertFalse(checkNotNull(db.bells().find(disabledId)).isEnabled)
-            assertFalse(checkNotNull(db.bells().find(failedId)).isEnabled)
-            assertTrue(active.isEmpty())
+            assertFalse(checkNotNull(db.bells().find(schedulerErrorId)).isEnabled)
+            assertEquals(
+                ScheduleFailureReason.SCHEDULER_ERROR,
+                checkNotNull(db.bells().find(schedulerErrorId)).failureReason
+            )
+            assertFalse(checkNotNull(db.bells().find(cancelledId)).isEnabled)
+            val recovered = checkNotNull(db.bells().find(blockedId))
+            assertTrue(recovered.isEnabled)
+            assertEquals(ScheduleFailureReason.NONE, recovered.failureReason)
+            assertEquals(mapOf((blockedId to recovered.revision) to recovered.triggerAtMillis), active)
         }
     }
 
@@ -281,12 +310,12 @@ class BellViewModelTest {
             override fun canSchedule() = access
             override fun cancel(id: Long, revision: Long) = Unit
 
-            override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): Boolean {
+            override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): ScheduleResult {
                 if (pauseOnSchedule) {
                     attempted.complete(id)
                     check(release.await(10, TimeUnit.SECONDS))
                 }
-                return access
+                return if (access) ScheduleResult.SCHEDULED else ScheduleResult.PERMISSION_DENIED
             }
         }
         var id = 0L
@@ -316,12 +345,12 @@ class BellViewModelTest {
             override fun canSchedule() = access
             override fun cancel(id: Long, revision: Long) = Unit
 
-            override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): Boolean {
+            override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): ScheduleResult {
                 if (pauseOnSchedule) {
                     attempted.complete(id)
                     check(release.await(10, TimeUnit.SECONDS))
                 }
-                return access
+                return if (access) ScheduleResult.SCHEDULED else ScheduleResult.PERMISSION_DENIED
             }
         }
         var id = 0L
@@ -354,10 +383,10 @@ class BellViewModelTest {
         val active = mutableMapOf<Pair<Long, Long>, Long>()
         val alarms = object : AlarmScheduler {
             override fun canSchedule() = true
-            override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): Boolean {
-                if (!accept) return false
+            override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): ScheduleResult {
+                if (!accept) return ScheduleResult.FAILED
                 active[id to revision] = triggerAtMillis
-                return true
+                return ScheduleResult.SCHEDULED
             }
 
             override fun cancel(id: Long, revision: Long) {
@@ -384,7 +413,185 @@ class BellViewModelTest {
             assertEquals(setOf(DayOfWeek.FRIDAY).toDaysMask(), row.daysMask)
             assertFalse(row.isEnabled)
             assertTrue(row.scheduleFailed)
+            assertEquals(ScheduleFailureReason.SCHEDULER_ERROR, row.failureReason)
             assertNull(row.triggerAtMillis)
+        }
+    }
+
+    @Test
+    fun onResumeDetectsRevocationDoesNotReopenDismissedDialogAndRecoversOnGrant() {
+        var access = true
+        val active = mutableMapOf<Pair<Long, Long>, Long>()
+        val alarms = object : AlarmScheduler {
+            override fun canSchedule() = access
+            override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): ScheduleResult {
+                if (!access) return ScheduleResult.PERMISSION_DENIED
+                active[id to revision] = triggerAtMillis
+                return ScheduleResult.SCHEDULED
+            }
+
+            override fun cancel(id: Long, revision: Long) {
+                active.remove(id to revision)
+            }
+        }
+        var activeId = 0L
+        var disabledId = 0L
+
+        withViewModel(alarms, prepare = { repository ->
+            activeId = repository.add("아침", 8, 0, setOf(DayOfWeek.MONDAY)).id
+            disabledId = repository.add("직접 끔", 9, 0, setOf(DayOfWeek.MONDAY)).id
+            repository.setEnabled(disabledId, false)
+        }) {
+            finishActions()
+            assertTrue(pendingIds.value.isEmpty())
+
+            // User revokes permission in background and returns to the app.
+            access = false
+            active.clear()
+            onResume()
+            finishActions()
+
+            assertEquals(listOf(activeId), pendingIds.value.toList())
+            assertEquals(
+                ScheduleFailureReason.PERMISSION_DENIED,
+                checkNotNull(db.bells().find(activeId)).failureReason
+            )
+
+            // User taps "나중에" and resumes again without granting: modal must not re-open.
+            dismissAccess()
+            onResume()
+            finishActions()
+            assertTrue(pendingIds.value.isEmpty())
+
+            // User manually grants permission in Settings and returns to the app: activeId recovers.
+            access = true
+            onResume()
+            finishActions()
+
+            assertTrue(pendingIds.value.isEmpty())
+            val recovered = checkNotNull(db.bells().find(activeId))
+            assertTrue(recovered.isEnabled)
+            assertEquals(ScheduleFailureReason.NONE, recovered.failureReason)
+            assertEquals(mapOf((activeId to recovered.revision) to recovered.triggerAtMillis), active)
+            assertFalse(checkNotNull(db.bells().find(disabledId)).isEnabled)
+        }
+    }
+
+    @Test
+    fun onSettingsResultAfterBackgroundBroadcastAndConsumeDoesNotReenableRetiredOneTimeBell() {
+        var access = false
+        var currentNow = ZonedDateTime.parse("2026-12-14T07:59:00+09:00[Asia/Seoul]")
+        val active = mutableMapOf<Pair<Long, Long>, Long>()
+        val alarms = object : AlarmScheduler {
+            override fun canSchedule() = access
+            override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): ScheduleResult {
+                if (!access) return ScheduleResult.PERMISSION_DENIED
+                active[id to revision] = triggerAtMillis
+                return ScheduleResult.SCHEDULED
+            }
+
+            override fun cancel(id: Long, revision: Long) {
+                active.remove(id to revision)
+            }
+        }
+        var repo: BellRepository? = null
+
+        withViewModel(alarms, now = { currentNow }, prepare = { repository ->
+            repo = repository
+        }) {
+            finishActions()
+            add("1회 종소리", 8, 0, emptySet())
+            finishActions()
+            val id = pendingIds.value.single()
+
+            // While user is in Settings, permission is granted and background receiver recovers the bell,
+            // then the one-time bell plays and retires before the user returns to MainActivity.
+            access = true
+            val r = checkNotNull(repo)
+            assertTrue(r.reconcile(rearmInDeliveryWindow = true).blockedIds.isEmpty())
+            val armed = checkNotNull(db.bells().find(id))
+            assertTrue(armed.isEnabled)
+            assertEquals(
+                ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]").toInstant().toEpochMilli(),
+                armed.triggerAtMillis
+            )
+
+            currentNow = currentNow.plusMinutes(1)
+            active.remove(id to armed.revision)
+            assertTrue(r.consume(id, armed.revision))
+            val retired = checkNotNull(db.bells().find(id))
+            assertFalse(retired.isEnabled)
+            assertEquals(ScheduleFailureReason.NONE, retired.failureReason)
+            assertNull(retired.triggerAtMillis)
+            assertTrue(active.isEmpty())
+
+            onSettingsResult()
+            finishActions()
+
+            assertTrue(pendingIds.value.isEmpty())
+            val afterReturn = checkNotNull(db.bells().find(id))
+            assertFalse(afterReturn.isEnabled)
+            assertEquals(ScheduleFailureReason.NONE, afterReturn.failureReason)
+            assertTrue(active.isEmpty())
+        }
+    }
+
+    @Test
+    fun onResumeRearmsActiveBellInDeliveryWindowAfterBackgroundRevocationAndGrant() {
+        var access = true
+        var currentNow = ZonedDateTime.parse("2026-12-14T07:59:00+09:00[Asia/Seoul]")
+        val active = mutableMapOf<Pair<Long, Long>, Long>()
+        val alarms = object : AlarmScheduler {
+            override fun canSchedule() = access
+            override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): ScheduleResult {
+                if (!access) return ScheduleResult.PERMISSION_DENIED
+                active[id to revision] = triggerAtMillis
+                return ScheduleResult.SCHEDULED
+            }
+
+            override fun cancel(id: Long, revision: Long) {
+                active.remove(id to revision)
+            }
+        }
+        var activeId = 0L
+        var activeRevision = 0L
+        var disabledId = 0L
+        var repo: BellRepository? = null
+        val expectedTrigger = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
+            .toInstant().toEpochMilli()
+
+        withViewModel(alarms, now = { currentNow }, prepare = { repository ->
+            repo = repository
+            activeId = repository.add("정각 1회", 8, 0, emptySet()).id
+            activeRevision = checkNotNull(db.bells().find(activeId)).revision
+            disabledId = repository.add("직접 끔", 8, 0, emptySet()).id
+            repository.setEnabled(disabledId, false)
+        }) {
+            finishActions()
+
+            // Revoke permission in background (OS clears AlarmManager entries while DB stays enabled),
+            // then restore permission inside the 60s delivery window and resume before JobService runs.
+            access = false
+            active.clear()
+            currentNow = ZonedDateTime.parse("2026-12-14T08:00:15+09:00[Asia/Seoul]")
+            access = true
+
+            onResume()
+            finishActions()
+
+            assertTrue(pendingIds.value.isEmpty())
+            assertEquals(mapOf((activeId to activeRevision) to expectedTrigger), active)
+            assertFalse(checkNotNull(db.bells().find(disabledId)).isEnabled)
+
+            // Once consumed, another onResume() must not resurrect the retired one-time bell.
+            val r = checkNotNull(repo)
+            active.remove(activeId to activeRevision)
+            assertTrue(r.consume(activeId, activeRevision))
+            onResume()
+            finishActions()
+
+            assertFalse(checkNotNull(db.bells().find(activeId)).isEnabled)
+            assertTrue(active.isEmpty())
         }
     }
 }

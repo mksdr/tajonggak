@@ -21,7 +21,11 @@ internal data class BellEntity(
     val isEnabled: Boolean = false,
     val triggerAtMillis: Long? = null,
     val revision: Long = 0,
-    val scheduleFailed: Boolean = false
+    val failureReason: ScheduleFailureReason = ScheduleFailureReason.NONE,
+    val pendingTriggerAtMillis: Long? = null
 ) {
-    fun toItem() = BellItem(id, name, hour, minute, daysMask.toDays(), isEnabled, scheduleFailed)
+    val scheduleFailed: Boolean
+        get() = failureReason != ScheduleFailureReason.NONE
+
+    fun toItem() = BellItem(id, name, hour, minute, daysMask.toDays(), isEnabled, failureReason)
 }

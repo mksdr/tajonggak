@@ -24,7 +24,14 @@ import java.util.Locale
 private val DayOfWeek.label: String
     get() = getDisplayName(TextStyle.SHORT, Locale.KOREAN)
 
-private val BellItemSaver = listSaver<BellItem?, Any>(
+internal fun restoreScheduleFailureReason(raw: Any?): ScheduleFailureReason = when (raw) {
+    is Int -> ScheduleFailureReason.fromStorageCode(raw)
+    // Preserve backward compatibility with saved editor state from v1 (scheduleFailed: Boolean).
+    is Boolean -> if (raw) ScheduleFailureReason.SCHEDULER_ERROR else ScheduleFailureReason.NONE
+    else -> ScheduleFailureReason.SCHEDULER_ERROR
+}
+
+internal val BellItemSaver = listSaver<BellItem?, Any>(
     save = { bell ->
         if (bell == null) emptyList()
         else listOf(
@@ -34,7 +41,7 @@ private val BellItemSaver = listSaver<BellItem?, Any>(
             bell.minute,
             bell.selectedDays.toDaysMask(),
             bell.isEnabled,
-            bell.scheduleFailed
+            bell.failureReason.storageCode
         )
     },
     restore = { saved ->
@@ -46,7 +53,7 @@ private val BellItemSaver = listSaver<BellItem?, Any>(
             minute = saved[3] as Int,
             selectedDays = (saved[4] as Int).toDays(),
             isEnabled = saved[5] as Boolean,
-            scheduleFailed = saved[6] as Boolean
+            failureReason = restoreScheduleFailureReason(saved.getOrNull(6))
         )
     }
 )
@@ -61,10 +68,12 @@ fun BellScreen(
     onToggle: (Long, Boolean) -> Unit,
     onDelete: (Long) -> Unit,
     onSettings: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    permissionModel: ExactAlarmPermissionModel = exactAlarmPermissionModel()
 ) {
     var adding by rememberSaveable { mutableStateOf(false) }
     var editing by rememberSaveable(stateSaver = BellItemSaver) { mutableStateOf<BellItem?>(null) }
+    val hasPermissionBlockedBells = bells.any { it.needsExactAlarmPermission }
     Scaffold(
         topBar = { TopAppBar(title = { Text("종소리") }) },
         floatingActionButton = {
@@ -92,6 +101,52 @@ fun BellScreen(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 96.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                if (hasPermissionBlockedBells) {
+                    item(key = "exact-alarm-permission-banner") {
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.errorContainer
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                Modifier.padding(
+                                    start = 16.dp,
+                                    top = 16.dp,
+                                    end = 16.dp,
+                                    bottom = 8.dp
+                                )
+                            ) {
+                                Text(
+                                    "정확한 알람 권한 대기 중",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Text(
+                                    when (permissionModel) {
+                                        ExactAlarmPermissionModel.USE_EXACT_ALARM ->
+                                            "기기 설정이나 정책으로 정확한 알람 예약이 제한되어 있습니다. 앱 설정을 확인해 주세요."
+                                        else ->
+                                            "권한을 허용하면 권한 부족으로 예약에 실패한 종소리가 자동으로 다시 예약됩니다. 직접 끈 종소리는 꺼진 상태로 유지됩니다."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(top = 4.dp)
+                                )
+                                if (permissionModel != ExactAlarmPermissionModel.NONE) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End
+                                    ) {
+                                        TextButton(onClick = onSettings) {
+                                            Text("권한 설정")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 items(bells, key = { it.id }) { bell ->
                     Card(
                         onClick = {
@@ -119,18 +174,39 @@ fun BellScreen(
                                     modifier = Modifier.semantics { contentDescription = bell.name }
                                 )
                             }
-                            if (bell.scheduleFailed) {
-                                Text(
-                                    "예약할 수 없어 종소리를 껐습니다. 다시 켜서 시도해 주세요.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.padding(top = 4.dp)
-                                )
+                            when (bell.failureReason) {
+                                ScheduleFailureReason.PERMISSION_DENIED -> {
+                                    Text(
+                                        "정확한 알람 권한이 없어 예약에 실패했습니다. 권한을 허용하면 다시 예약됩니다.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.padding(top = 4.dp)
+                                    )
+                                }
+                                ScheduleFailureReason.SCHEDULER_ERROR -> {
+                                    Text(
+                                        "예약할 수 없어 종소리를 껐습니다. 다시 켜서 시도해 주세요.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.padding(top = 4.dp)
+                                    )
+                                }
+                                ScheduleFailureReason.NONE -> Unit
                             }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.End
                             ) {
+                                if (bell.needsExactAlarmPermission) {
+                                    TextButton(
+                                        onClick = { onToggle(bell.id, false) },
+                                        modifier = Modifier.semantics {
+                                            contentDescription = "${bell.name} 예약 취소"
+                                        }
+                                    ) {
+                                        Text("예약 취소")
+                                    }
+                                }
                                 TextButton(
                                     onClick = {
                                         adding = false
@@ -170,8 +246,21 @@ fun BellScreen(
         AlertDialog(
             onDismissRequest = onDismiss,
             title = { Text("정확한 알람 권한이 필요합니다") },
-            text = { Text("설정에서 ‘알람 및 리마인더’를 허용해 주세요. 허용하기 전까지 종소리는 꺼져 있습니다.") },
-            confirmButton = { TextButton(onClick = onSettings) { Text("설정 열기") } },
+            text = {
+                Text(
+                    when (permissionModel) {
+                        ExactAlarmPermissionModel.USE_EXACT_ALARM ->
+                            "기기 설정이나 정책으로 정확한 알람 예약이 제한되어 있습니다. 앱 설정을 확인해 주세요."
+                        else ->
+                            "설정에서 ‘알람 및 리마인더’를 허용해 주세요. 권한이 허용되면 예약에 실패한 종소리가 자동으로 다시 예약되며, 직접 끈 종소리는 꺼진 상태로 유지됩니다."
+                    }
+                )
+            },
+            confirmButton = {
+                if (permissionModel != ExactAlarmPermissionModel.NONE) {
+                    TextButton(onClick = onSettings) { Text("설정 열기") }
+                }
+            },
             dismissButton = { TextButton(onClick = onDismiss) { Text("나중에") } }
         )
     }

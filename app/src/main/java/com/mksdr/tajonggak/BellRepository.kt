@@ -19,6 +19,11 @@ private const val DELIVERY_WINDOW_MILLIS = 60_000L
 
 internal data class BellUpdate(val bell: BellItem, val rescheduled: Boolean)
 
+internal data class ReconcileResult(
+    val blockedIds: List<Long>,
+    val newlyBlockedIds: List<Long>
+)
+
 internal class BellRepository(
     private val dao: BellDao,
     private val alarms: AlarmScheduler,
@@ -55,17 +60,25 @@ internal class BellRepository(
         val edited = current.copy(
             name = name.trim(), hour = hour, minute = minute, daysMask = days.toDaysMask()
         )
-        if (edited.isEnabled) {
-            BellUpdate(register(edited).toItem(), rescheduled = true)
-        } else {
-            dao.update(edited)
-            BellUpdate(edited.toItem(), rescheduled = false)
+        when {
+            edited.isEnabled -> BellUpdate(register(edited).toItem(), rescheduled = true)
+            edited.failureReason == ScheduleFailureReason.PERMISSION_DENIED -> {
+                val pendingTrigger = edited.toItem().nextTrigger(now()).toInstant().toEpochMilli()
+                val updated = edited.copy(pendingTriggerAtMillis = pendingTrigger)
+                dao.update(updated)
+                BellUpdate(updated.toItem(), rescheduled = false)
+            }
+            else -> {
+                dao.update(edited)
+                BellUpdate(edited.toItem(), rescheduled = false)
+            }
         }
     }
 
     suspend fun setEnabled(id: Long, enabled: Boolean): BellItem? = change {
         val bell = dao.find(id) ?: return@change null
-        if (enabled) register(bell).toItem() else disable(bell).toItem()
+        if (enabled) register(bell).toItem()
+        else disable(bell, ScheduleFailureReason.NONE).toItem()
     }
 
     suspend fun delete(id: Long) = change {
@@ -123,43 +136,143 @@ internal class BellRepository(
         advance(bell, after)
     }
 
-    suspend fun reconcile(afterBoot: Boolean = false): List<Long> = change {
-        val currentTime = now().toInstant().toEpochMilli()
-        dao.enabled().mapNotNull { bell ->
-            // The service handles this occurrence and any attempt to schedule its successor.
-            if (BellDelivery(bell.id, bell.revision) in queuedDeliveries) return@mapNotNull null
-
-            val canSchedule = alarms.canSchedule()
-            // Leave permission recovery to the UI so it can show which bells need access.
-            if (afterBoot && !canSchedule) return@mapNotNull null
-
-            val trigger = checkNotNull(bell.triggerAtMillis)
-            val reconciled = when {
-                !canSchedule -> disable(bell, failed = true)
-                trigger > currentTime -> rearm(bell, trigger)
-                currentTime - trigger >= DELIVERY_WINDOW_MILLIS -> advance(bell)
-                // After boot, even an occurrence within the delivery window needs a new alarm.
-                afterBoot -> rearm(bell, trigger)
-                else -> bell
+    // Synchronize active and permission-blocked bells with live exact alarm permission state.
+    // Manually disabled bells (NONE) and non-permission failures (SCHEDULER_ERROR) are never enabled.
+    suspend fun reconcile(
+        afterBoot: Boolean = false,
+        rearmInDeliveryWindow: Boolean = afterBoot
+    ): ReconcileResult {
+        val bellIds = changes.withLock {
+            withContext(Dispatchers.IO) {
+                dao.activeOrFailedWith(ScheduleFailureReason.PERMISSION_DENIED).map { it.id }
             }
-            reconciled.id.takeIf { reconciled.scheduleFailed && !alarms.canSchedule() }
         }
-    }
-
-    // Recalculate active alarms from wall-clock rules when system time or time zone changes.
-    // Acquire the mutation lock per bell so durable background jobs can stop and resume cleanly.
-    suspend fun recalculateForTimeChange() {
-        val bellIds = changes.withLock { withContext(Dispatchers.IO) { dao.enabled().map { it.id } } }
+        val blockedIds = mutableListOf<Long>()
+        val newlyBlockedIds = mutableListOf<Long>()
         for (id in bellIds) {
             currentCoroutineContext().ensureActive()
             change {
-                val bell = dao.find(id)?.takeIf { it.isEnabled } ?: return@change
-                recalculateBell(bell)
+                val bell = dao.find(id) ?: return@change
+                when {
+                    bell.isEnabled -> reconcileActiveBell(
+                        bell = bell,
+                        rearmInDeliveryWindow = rearmInDeliveryWindow,
+                        blockedIds = blockedIds,
+                        newlyBlockedIds = newlyBlockedIds
+                    )
+                    bell.failureReason == ScheduleFailureReason.PERMISSION_DENIED ->
+                        reconcilePermissionBlockedBell(bell = bell, blockedIds = blockedIds)
+                }
+            }
+        }
+        return ReconcileResult(blockedIds = blockedIds, newlyBlockedIds = newlyBlockedIds)
+    }
+
+    private suspend fun reconcileActiveBell(
+        bell: BellEntity,
+        rearmInDeliveryWindow: Boolean,
+        blockedIds: MutableList<Long>,
+        newlyBlockedIds: MutableList<Long>
+    ) {
+        // The service handles this occurrence and any attempt to schedule its successor.
+        if (BellDelivery(bell.id, bell.revision) in queuedDeliveries) return
+
+        val currentNow = now()
+        val currentTime = currentNow.toInstant().toEpochMilli()
+        val trigger = checkNotNull(bell.triggerAtMillis)
+        val expired = currentTime - trigger >= DELIVERY_WINDOW_MILLIS
+
+        // Retire expired one-time bells first so permission recovery never schedules them for tomorrow.
+        if (expired && bell.daysMask == 0) {
+            disable(bell, ScheduleFailureReason.NONE)
+            return
+        }
+
+        if (!alarms.canSchedule()) {
+            val pendingTrigger = if (expired) {
+                bell.toItem().nextTrigger(currentNow).toInstant().toEpochMilli()
+            } else {
+                trigger
+            }
+            blockForPermission(bell, pendingTriggerAtMillis = pendingTrigger)
+            blockedIds += bell.id
+            newlyBlockedIds += bell.id
+            return
+        }
+
+        val reconciled = when {
+            trigger > currentTime -> rearm(bell, trigger)
+            expired -> register(bell, currentNow)
+            // After boot or permission restoration, even an in-window occurrence needs a new alarm.
+            rearmInDeliveryWindow -> rearm(bell, trigger)
+            else -> bell
+        }
+        if (reconciled.failureReason == ScheduleFailureReason.PERMISSION_DENIED) {
+            blockedIds += reconciled.id
+            newlyBlockedIds += reconciled.id
+        }
+    }
+
+    private suspend fun reconcilePermissionBlockedBell(
+        bell: BellEntity,
+        blockedIds: MutableList<Long>
+    ) {
+        val currentNow = now()
+        val currentTime = currentNow.toInstant().toEpochMilli()
+        val pendingTrigger = bell.pendingTriggerAtMillis
+        val expired = pendingTrigger != null && currentTime - pendingTrigger >= DELIVERY_WINDOW_MILLIS
+
+        // Retire one-time bells whose intended occurrence already elapsed while permission was missing.
+        if (expired && bell.daysMask == 0) {
+            disable(bell, ScheduleFailureReason.NONE)
+            return
+        }
+
+        if (!alarms.canSchedule()) {
+            if (expired) {
+                val nextTrigger = bell.toItem().nextTrigger(currentNow).toInstant().toEpochMilli()
+                dao.update(bell.copy(pendingTriggerAtMillis = nextTrigger))
+            }
+            blockedIds += bell.id
+            return
+        }
+
+        val recovered = if (
+            pendingTrigger != null &&
+            !expired &&
+            (bell.daysMask == 0 || bell.matchesLocalSchedule(pendingTrigger, currentNow.zone))
+        ) {
+            registerAt(bell, pendingTrigger)
+        } else {
+            register(bell, currentNow)
+        }
+        if (recovered.failureReason == ScheduleFailureReason.PERMISSION_DENIED) {
+            blockedIds += recovered.id
+        }
+    }
+
+    // Recalculate active and permission-blocked alarms from wall-clock rules on time or zone change.
+    // Acquire the mutation lock per bell so durable background jobs can stop and resume cleanly.
+    suspend fun recalculateForTimeChange() {
+        val bellIds = changes.withLock {
+            withContext(Dispatchers.IO) {
+                dao.activeOrFailedWith(ScheduleFailureReason.PERMISSION_DENIED).map { it.id }
+            }
+        }
+        for (id in bellIds) {
+            currentCoroutineContext().ensureActive()
+            change {
+                val bell = dao.find(id) ?: return@change
+                when {
+                    bell.isEnabled -> recalculateActiveBell(bell)
+                    bell.failureReason == ScheduleFailureReason.PERMISSION_DENIED ->
+                        recalculatePermissionBlockedBell(bell)
+                }
             }
         }
     }
 
-    private suspend fun recalculateBell(bell: BellEntity) {
+    private suspend fun recalculateActiveBell(bell: BellEntity) {
         // The service handles this occurrence and any attempt to schedule its successor.
         if (BellDelivery(bell.id, bell.revision) in queuedDeliveries) return
 
@@ -169,29 +282,22 @@ internal class BellRepository(
         val withinDeliveryWindow =
             trigger <= currentTime && currentTime - trigger < DELIVERY_WINDOW_MILLIS
         if (withinDeliveryWindow && bell.matchesLocalSchedule(trigger, currentNow.zone)) {
+            if (!alarms.canSchedule()) {
+                blockForPermission(bell, pendingTriggerAtMillis = trigger)
+            }
             return
         }
 
         // Retire one-time bells whose stored trigger instant has already elapsed; still-future
         // one-time bells (trigger > currentTime) are recalculated to the next local occurrence.
         if (bell.daysMask == 0 && trigger <= currentTime) {
-            disable(bell)
+            disable(bell, ScheduleFailureReason.NONE)
             return
         }
 
         val recalculated = bell.toItem().nextTrigger(currentNow).toInstant().toEpochMilli()
         if (!alarms.canSchedule()) {
-            // Leave permission recovery to the UI, but cancel stale alarms and update the target.
-            if (recalculated != trigger) {
-                dao.update(
-                    bell.copy(
-                        triggerAtMillis = recalculated,
-                        revision = bell.revision + 1,
-                        scheduleFailed = false
-                    )
-                )
-            }
-            alarms.cancel(bell.id, bell.revision)
+            blockForPermission(bell, pendingTriggerAtMillis = recalculated)
             return
         }
 
@@ -200,6 +306,36 @@ internal class BellRepository(
         } else {
             register(bell, currentNow)
         }
+    }
+
+    private suspend fun recalculatePermissionBlockedBell(bell: BellEntity) {
+        val currentNow = now()
+        val currentTime = currentNow.toInstant().toEpochMilli()
+        val pendingTrigger = bell.pendingTriggerAtMillis
+        val withinDeliveryWindow = pendingTrigger != null &&
+            pendingTrigger <= currentTime &&
+            currentTime - pendingTrigger < DELIVERY_WINDOW_MILLIS
+        if (withinDeliveryWindow && bell.matchesLocalSchedule(pendingTrigger, currentNow.zone)) {
+            if (alarms.canSchedule()) {
+                registerAt(bell, pendingTrigger)
+            }
+            return
+        }
+
+        if (bell.daysMask == 0 && pendingTrigger != null && pendingTrigger <= currentTime) {
+            disable(bell, ScheduleFailureReason.NONE)
+            return
+        }
+
+        val recalculated = bell.toItem().nextTrigger(currentNow).toInstant().toEpochMilli()
+        if (!alarms.canSchedule()) {
+            if (recalculated != pendingTrigger) {
+                dao.update(bell.copy(pendingTriggerAtMillis = recalculated))
+            }
+            return
+        }
+
+        registerAt(bell, recalculated)
     }
 
     private fun BellEntity.matchesLocalSchedule(triggerAtMillis: Long, zone: ZoneId): Boolean {
@@ -212,28 +348,77 @@ internal class BellRepository(
 
     // Reuse the stored occurrence so that a second request replaces the same PendingIntent.
     private suspend fun rearm(bell: BellEntity, trigger: Long): BellEntity =
-        if (alarms.schedule(bell.id, bell.revision, trigger)) bell else disable(bell, failed = true)
+        when (alarms.schedule(bell.id, bell.revision, trigger)) {
+            ScheduleResult.SCHEDULED -> bell
+            ScheduleResult.PERMISSION_DENIED ->
+                blockForPermission(bell, pendingTriggerAtMillis = trigger)
+            ScheduleResult.FAILED -> disable(bell, ScheduleFailureReason.SCHEDULER_ERROR)
+        }
 
     private suspend fun advance(bell: BellEntity, after: ZonedDateTime = now()): BellEntity =
-        if (bell.daysMask == 0) disable(bell) else register(bell, after)
+        if (bell.daysMask == 0) disable(bell, ScheduleFailureReason.NONE)
+        else register(bell, after)
 
     private suspend fun register(bell: BellEntity, after: ZonedDateTime = now()): BellEntity {
         val trigger = bell.toItem().nextTrigger(after).toInstant().toEpochMilli()
+        return registerAt(bell, trigger)
+    }
+
+    private suspend fun registerAt(bell: BellEntity, trigger: Long): BellEntity {
         val next = bell.copy(
-            isEnabled = true, triggerAtMillis = trigger, revision = bell.revision + 1,
-            scheduleFailed = false
+            isEnabled = true,
+            triggerAtMillis = trigger,
+            revision = bell.revision + 1,
+            failureReason = ScheduleFailureReason.NONE,
+            pendingTriggerAtMillis = null
         )
         // Commit the desired occurrence first so even a process restart rejects the old revision.
         // Reconciliation can re-arm this stored occurrence if registration is interrupted.
         dao.update(next)
-        val registered = alarms.schedule(next.id, next.revision, trigger)
+        val result = alarms.schedule(next.id, next.revision, trigger)
         if (bell.isEnabled) alarms.cancel(bell.id, bell.revision)
-        if (!registered) return disable(next, failed = true)
-        return next
+        return when (result) {
+            ScheduleResult.SCHEDULED -> next
+            ScheduleResult.PERMISSION_DENIED -> {
+                val blocked = next.copy(
+                    isEnabled = false,
+                    triggerAtMillis = null,
+                    failureReason = ScheduleFailureReason.PERMISSION_DENIED,
+                    pendingTriggerAtMillis = trigger
+                )
+                dao.update(blocked)
+                blocked
+            }
+            ScheduleResult.FAILED -> disable(next, ScheduleFailureReason.SCHEDULER_ERROR)
+        }
     }
 
-    private suspend fun disable(bell: BellEntity, failed: Boolean = false): BellEntity {
-        val disabled = bell.copy(isEnabled = false, triggerAtMillis = null, scheduleFailed = failed)
+    private suspend fun blockForPermission(
+        bell: BellEntity,
+        pendingTriggerAtMillis: Long
+    ): BellEntity {
+        val blocked = bell.copy(
+            isEnabled = false,
+            triggerAtMillis = null,
+            revision = if (bell.isEnabled) bell.revision + 1 else bell.revision,
+            failureReason = ScheduleFailureReason.PERMISSION_DENIED,
+            pendingTriggerAtMillis = pendingTriggerAtMillis
+        )
+        dao.update(blocked)
+        if (bell.isEnabled) alarms.cancel(bell.id, bell.revision)
+        return blocked
+    }
+
+    private suspend fun disable(
+        bell: BellEntity,
+        failureReason: ScheduleFailureReason = ScheduleFailureReason.NONE
+    ): BellEntity {
+        val disabled = bell.copy(
+            isEnabled = false,
+            triggerAtMillis = null,
+            failureReason = failureReason,
+            pendingTriggerAtMillis = null
+        )
         dao.update(disabled)
         if (bell.isEnabled) alarms.cancel(bell.id, bell.revision)
         return disabled

@@ -23,9 +23,10 @@ class BellViewModel internal constructor(
 
     init {
         mutate {
-            val blockedIds = repository.reconcile()
-            if (blockedIds.isNotEmpty()) {
-                state["pendingIds"] = (pendingIds.value.toList() + blockedIds).distinct().toLongArray()
+            val result = repository.reconcile(rearmInDeliveryWindow = repository.canSchedule())
+            if (result.blockedIds.isNotEmpty()) {
+                state["pendingIds"] =
+                    (pendingIds.value.toList() + result.blockedIds).distinct().toLongArray()
             }
         }
     }
@@ -59,7 +60,7 @@ class BellViewModel internal constructor(
 
     private fun updateAccess(id: Long, bell: BellItem?) {
         val ids = pendingIds.value
-        if (bell?.scheduleFailed == true && !repository.canSchedule()) {
+        if (bell?.needsExactAlarmPermission == true) {
             if (id !in ids) state["pendingIds"] = ids + id
         } else if (id in ids) {
             state["pendingIds"] = ids.filterNot { it == id }.toLongArray()
@@ -71,10 +72,18 @@ class BellViewModel internal constructor(
     }
 
     fun onSettingsResult() = mutate {
-        val ids = pendingIds.value
         dismissAccess()
-        if (repository.canSchedule()) {
-            for (id in ids) updateAccess(id, repository.setEnabled(id, true))
+        repository.reconcile(rearmInDeliveryWindow = repository.canSchedule())
+    }
+
+    fun onResume() = mutate {
+        val result = repository.reconcile(rearmInDeliveryWindow = repository.canSchedule())
+        if (result.blockedIds.isEmpty()) {
+            dismissAccess()
+        } else {
+            val stillBlocked = result.blockedIds.toSet()
+            val retained = pendingIds.value.filter { it in stillBlocked }
+            state["pendingIds"] = (retained + result.newlyBlockedIds).distinct().toLongArray()
         }
     }
 }

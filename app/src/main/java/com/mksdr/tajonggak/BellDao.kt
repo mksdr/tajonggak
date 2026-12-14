@@ -17,6 +17,9 @@ internal interface BellDao {
     @Query("SELECT * FROM bells WHERE isEnabled = 1")
     suspend fun enabled(): List<BellEntity>
 
+    @Query("SELECT * FROM bells WHERE isEnabled = 1 OR failureReason = :reason")
+    suspend fun activeOrFailedWith(reason: ScheduleFailureReason): List<BellEntity>
+
     @Insert
     suspend fun insert(bell: BellEntity): Long
 

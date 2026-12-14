@@ -1,10 +1,7 @@
 package com.mksdr.tajonggak
 
 import android.content.ActivityNotFoundException
-import android.content.Intent
-import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -12,7 +9,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
-import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mksdr.tajonggak.ui.theme.타종각Theme
 
@@ -43,17 +39,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.onResume()
+    }
+
     private fun openAlarmSettings() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val intent = Intent(
-                Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, "package:$packageName".toUri()
-            )
+        val candidates = exactAlarmSettingsIntents(packageName)
+        for (intent in candidates) {
             try {
                 alarmSettings.launch(intent)
+                return
             } catch (_: ActivityNotFoundException) {
-                viewModel.dismissAccess()
-                Toast.makeText(this, "설정에서 알람 및 리마인더 권한을 허용해 주세요.", Toast.LENGTH_LONG).show()
+                // Try the next fallback settings screen.
+            } catch (_: SecurityException) {
+                // Some devices restrict launching the package-scoped settings screen directly.
             }
         }
+        viewModel.dismissAccess()
+        val message = when (exactAlarmPermissionModel()) {
+            ExactAlarmPermissionModel.USE_EXACT_ALARM ->
+                "앱 설정에서 정확한 알람 권한 상태를 확인해 주세요."
+            else ->
+                "설정에서 알람 및 리마인더 권한을 허용해 주세요."
+        }
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 }

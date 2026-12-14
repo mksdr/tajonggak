@@ -2,6 +2,17 @@ package com.mksdr.tajonggak
 
 import java.time.DayOfWeek
 
+enum class ScheduleFailureReason(internal val storageCode: Int) {
+    NONE(0),
+    PERMISSION_DENIED(1),
+    SCHEDULER_ERROR(2);
+
+    companion object {
+        internal fun fromStorageCode(code: Int): ScheduleFailureReason =
+            entries.firstOrNull { it.storageCode == code } ?: SCHEDULER_ERROR
+    }
+}
+
 data class BellItem(
     val id: Long,
     val name: String,
@@ -9,5 +20,11 @@ data class BellItem(
     val minute: Int,
     val selectedDays: Set<DayOfWeek>,
     val isEnabled: Boolean,
-    val scheduleFailed: Boolean = false
-)
+    val failureReason: ScheduleFailureReason = ScheduleFailureReason.NONE
+) {
+    val scheduleFailed: Boolean
+        get() = failureReason != ScheduleFailureReason.NONE
+
+    val needsExactAlarmPermission: Boolean
+        get() = failureReason == ScheduleFailureReason.PERMISSION_DENIED
+}

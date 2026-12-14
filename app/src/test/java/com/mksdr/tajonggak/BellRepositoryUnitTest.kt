@@ -206,7 +206,9 @@ class BellRepositoryUnitTest {
 
         val result = checkNotNull(repository.update(bell.id, "  점심  ", 12, 30, updatedDays))
 
-        val expectedItem = BellItem(bell.id, "점심", 12, 30, updatedDays, isEnabled = true, scheduleFailed = false)
+        val expectedItem = BellItem(
+            bell.id, "점심", 12, 30, updatedDays, isEnabled = true, failureReason = ScheduleFailureReason.NONE
+        )
         assertEquals(BellUpdate(expectedItem, rescheduled = true), result)
 
         val saved = checkNotNull(dao.find(bell.id))
@@ -233,7 +235,9 @@ class BellRepositoryUnitTest {
 
         val result = checkNotNull(repository.update(bell.id, " 저녁 ", 19, 45, emptySet()))
 
-        val expectedItem = BellItem(bell.id, "저녁", 19, 45, emptySet(), isEnabled = false, scheduleFailed = false)
+        val expectedItem = BellItem(
+            bell.id, "저녁", 19, 45, emptySet(), isEnabled = false, failureReason = ScheduleFailureReason.NONE
+        )
         assertEquals(BellUpdate(expectedItem, rescheduled = false), result)
 
         val saved = checkNotNull(dao.find(bell.id))
@@ -258,10 +262,20 @@ class BellRepositoryUnitTest {
         val result = checkNotNull(repository.update(failed.id, "수정됨", 10, 0, setOf(DayOfWeek.FRIDAY)))
 
         val expectedItem = BellItem(
-            failed.id, "수정됨", 10, 0, setOf(DayOfWeek.FRIDAY), isEnabled = false, scheduleFailed = true
+            failed.id,
+            "수정됨",
+            10,
+            0,
+            setOf(DayOfWeek.FRIDAY),
+            isEnabled = false,
+            failureReason = ScheduleFailureReason.PERMISSION_DENIED
         )
         assertEquals(BellUpdate(expectedItem, rescheduled = false), result)
         assertEquals(expectedItem, dao.find(failed.id)?.toItem())
+        assertEquals(
+            expectedItem.nextTrigger(now).toInstant().toEpochMilli(),
+            dao.find(failed.id)?.pendingTriggerAtMillis
+        )
         assertTrue(alarms.active.isEmpty())
     }
 
@@ -274,13 +288,26 @@ class BellRepositoryUnitTest {
 
         val result = checkNotNull(repository.update(bell.id, "수정 후", 9, 15, updatedDays))
 
-        val failedItem = BellItem(bell.id, "수정 후", 9, 15, updatedDays, isEnabled = false, scheduleFailed = true)
+        val failedItem = BellItem(
+            bell.id,
+            "수정 후",
+            9,
+            15,
+            updatedDays,
+            isEnabled = false,
+            failureReason = ScheduleFailureReason.PERMISSION_DENIED
+        )
         assertEquals(BellUpdate(failedItem, rescheduled = true), result)
 
         val failedRow = checkNotNull(dao.find(bell.id))
         assertFalse(failedRow.isEnabled)
         assertTrue(failedRow.scheduleFailed)
+        assertEquals(ScheduleFailureReason.PERMISSION_DENIED, failedRow.failureReason)
         assertNull(failedRow.triggerAtMillis)
+        assertEquals(
+            failedItem.nextTrigger(now).toInstant().toEpochMilli(),
+            failedRow.pendingTriggerAtMillis
+        )
         assertTrue(failedRow.revision > initial.revision)
         assertTrue(alarms.active.isEmpty())
         assertFalse(repository.isCurrent(bell.id, initial.revision))
@@ -288,7 +315,7 @@ class BellRepositoryUnitTest {
 
         alarms.permission = true
         val recovered = checkNotNull(repository.setEnabled(bell.id, true))
-        val expectedRecovered = failedItem.copy(isEnabled = true, scheduleFailed = false)
+        val expectedRecovered = failedItem.copy(isEnabled = true, failureReason = ScheduleFailureReason.NONE)
         assertEquals(expectedRecovered, recovered)
 
         val recoveredRow = checkNotNull(dao.find(bell.id))
@@ -685,20 +712,28 @@ class BellRepositoryUnitTest {
 
         val deferredRepeat = checkNotNull(dao.find(activeRepeat.id))
         val expectedUtcNine = ZonedDateTime.parse("2026-12-14T09:00:00Z[UTC]").toInstant().toEpochMilli()
-        assertTrue(deferredRepeat.isEnabled)
-        assertFalse(deferredRepeat.scheduleFailed)
-        assertEquals(expectedUtcNine, deferredRepeat.triggerAtMillis)
+        assertFalse(deferredRepeat.isEnabled)
+        assertEquals(ScheduleFailureReason.PERMISSION_DENIED, deferredRepeat.failureReason)
+        assertNull(deferredRepeat.triggerAtMillis)
+        assertEquals(expectedUtcNine, deferredRepeat.pendingTriggerAtMillis)
         assertTrue(deferredRepeat.revision > repeatInitial.revision)
         assertTrue(alarms.active.isEmpty())
 
         // If permission is restored before opening the app, reconcile arms the updated UTC target.
         alarms.permission = true
-        assertTrue(repository.reconcile().isEmpty())
-        assertEquals(mapOf((activeRepeat.id to deferredRepeat.revision) to expectedUtcNine), alarms.active)
+        assertTrue(repository.reconcile().blockedIds.isEmpty())
+        val recoveredRepeat = checkNotNull(dao.find(activeRepeat.id))
+        assertTrue(recoveredRepeat.isEnabled)
+        assertEquals(ScheduleFailureReason.NONE, recoveredRepeat.failureReason)
+        assertNull(recoveredRepeat.pendingTriggerAtMillis)
+        assertEquals(expectedUtcNine, recoveredRepeat.triggerAtMillis)
+        assertEquals(mapOf((activeRepeat.id to recoveredRepeat.revision) to expectedUtcNine), alarms.active)
 
         // If permission is revoked when opening the app, reconcile reports it for UI recovery.
         alarms.permission = false
-        assertEquals(listOf(activeRepeat.id), repository.reconcile())
+        val revoked = repository.reconcile()
+        assertEquals(listOf(activeRepeat.id), revoked.blockedIds)
+        assertEquals(listOf(activeRepeat.id), revoked.newlyBlockedIds)
     }
 
     @Test
@@ -713,10 +748,332 @@ class BellRepositoryUnitTest {
         val saved = checkNotNull(dao.find(bell.id))
         assertFalse(saved.isEnabled)
         assertTrue(saved.scheduleFailed)
+        assertEquals(ScheduleFailureReason.SCHEDULER_ERROR, saved.failureReason)
         assertNull(saved.triggerAtMillis)
+        assertNull(saved.pendingTriggerAtMillis)
         assertTrue(saved.revision > initial.revision)
         assertTrue(alarms.active.isEmpty())
         assertFalse(repository.isCurrent(bell.id, initial.revision))
+    }
+
+    @Test
+    fun permissionRecoveryRestoresOnlyPermissionBlockedAndActiveBellsNotManualOrSchedulerErrors() = runBlocking {
+        val activeRepeat = repository.add("활성 반복", 8, 0, setOf(DayOfWeek.MONDAY))
+        val manualDisabled = repository.add("직접 끔", 8, 30, setOf(DayOfWeek.MONDAY))
+        repository.setEnabled(manualDisabled.id, false)
+
+        alarms.accept = false
+        val schedulerError = repository.add("시스템 실패", 9, 0, setOf(DayOfWeek.MONDAY))
+        assertEquals(ScheduleFailureReason.SCHEDULER_ERROR, schedulerError.failureReason)
+        alarms.accept = true
+
+        // Revoke exact alarm permission.
+        alarms.permission = false
+        val addedWhileRevoked = repository.add("권한 부족 추가", 9, 30, setOf(DayOfWeek.TUESDAY))
+        val cancelledBlocked = repository.add("예약 취소 예정", 10, 0, setOf(DayOfWeek.WEDNESDAY))
+        assertEquals(ScheduleFailureReason.PERMISSION_DENIED, addedWhileRevoked.failureReason)
+        assertEquals(ScheduleFailureReason.PERMISSION_DENIED, cancelledBlocked.failureReason)
+
+        // User explicitly cancels/disables one of the permission-blocked bells.
+        val cancelled = checkNotNull(repository.setEnabled(cancelledBlocked.id, false))
+        assertFalse(cancelled.isEnabled)
+        assertEquals(ScheduleFailureReason.NONE, cancelled.failureReason)
+
+        // First reconcile detects activeRepeat as newly blocked and reports both blocked bells.
+        val firstReconcile = repository.reconcile()
+        assertEquals(setOf(activeRepeat.id, addedWhileRevoked.id), firstReconcile.blockedIds.toSet())
+        assertEquals(listOf(activeRepeat.id), firstReconcile.newlyBlockedIds)
+
+        // Second reconcile while still revoked reports blockedIds without newlyBlockedIds.
+        val secondReconcile = repository.reconcile()
+        assertEquals(setOf(activeRepeat.id, addedWhileRevoked.id), secondReconcile.blockedIds.toSet())
+        assertTrue(secondReconcile.newlyBlockedIds.isEmpty())
+
+        // Restore exact alarm permission and recover.
+        alarms.permission = true
+        val recovered = repository.reconcile(rearmInDeliveryWindow = true)
+        assertTrue(recovered.blockedIds.isEmpty())
+        assertTrue(recovered.newlyBlockedIds.isEmpty())
+
+        val recoveredActive = checkNotNull(dao.find(activeRepeat.id))
+        val recoveredAdded = checkNotNull(dao.find(addedWhileRevoked.id))
+        val stillManual = checkNotNull(dao.find(manualDisabled.id))
+        val stillCancelled = checkNotNull(dao.find(cancelledBlocked.id))
+        val stillSchedulerError = checkNotNull(dao.find(schedulerError.id))
+
+        assertTrue(recoveredActive.isEnabled)
+        assertEquals(ScheduleFailureReason.NONE, recoveredActive.failureReason)
+        assertNull(recoveredActive.pendingTriggerAtMillis)
+
+        assertTrue(recoveredAdded.isEnabled)
+        assertEquals(ScheduleFailureReason.NONE, recoveredAdded.failureReason)
+        assertNull(recoveredAdded.pendingTriggerAtMillis)
+
+        // Manually disabled, explicitly cancelled, and non-permission failed bells must remain OFF.
+        assertFalse(stillManual.isEnabled)
+        assertEquals(ScheduleFailureReason.NONE, stillManual.failureReason)
+        assertFalse(stillCancelled.isEnabled)
+        assertEquals(ScheduleFailureReason.NONE, stillCancelled.failureReason)
+        assertFalse(stillSchedulerError.isEnabled)
+        assertEquals(ScheduleFailureReason.SCHEDULER_ERROR, stillSchedulerError.failureReason)
+
+        assertEquals(
+            setOf(activeRepeat.id to recoveredActive.revision, addedWhileRevoked.id to recoveredAdded.revision),
+            alarms.active.keys
+        )
+    }
+
+    @Test
+    fun expiredOneTimeBellIsRetiredWithoutReschedulingForTomorrowOnPermissionRecovery() = runBlocking {
+        // 2026-12-14 07:59 Monday
+        val activeOnce = repository.add("만료될 활성 1회", 8, 0, emptySet())
+        val activeRepeat = repository.add("만료 후 다음 주 반복", 8, 0, setOf(DayOfWeek.MONDAY))
+
+        alarms.permission = false
+        val addedOnceWhileRevoked = repository.add("만료될 대기 1회", 8, 0, emptySet())
+
+        // Revoke detected at 07:59:30 before expiration.
+        now = ZonedDateTime.parse("2026-12-14T07:59:30+09:00[Asia/Seoul]")
+        val blockedBeforeExpiry = repository.reconcile()
+        assertEquals(
+            setOf(activeOnce.id, activeRepeat.id, addedOnceWhileRevoked.id),
+            blockedBeforeExpiry.blockedIds.toSet()
+        )
+
+        // Time passes past the 60-second delivery window (08:01:00) before permission is restored.
+        now = ZonedDateTime.parse("2026-12-14T08:01:00+09:00[Asia/Seoul]")
+        val blockedAfterExpiry = repository.reconcile()
+        assertEquals(listOf(activeRepeat.id), blockedAfterExpiry.blockedIds)
+
+        val retiredActiveOnce = checkNotNull(dao.find(activeOnce.id))
+        val retiredAddedOnce = checkNotNull(dao.find(addedOnceWhileRevoked.id))
+        assertFalse(retiredActiveOnce.isEnabled)
+        assertEquals(ScheduleFailureReason.NONE, retiredActiveOnce.failureReason)
+        assertNull(retiredActiveOnce.pendingTriggerAtMillis)
+        assertFalse(retiredAddedOnce.isEnabled)
+        assertEquals(ScheduleFailureReason.NONE, retiredAddedOnce.failureReason)
+        assertNull(retiredAddedOnce.pendingTriggerAtMillis)
+
+        // When permission is finally restored, expired one-time bells stay OFF; repeating bell advances.
+        alarms.permission = true
+        assertTrue(repository.reconcile(rearmInDeliveryWindow = true).blockedIds.isEmpty())
+
+        assertFalse(checkNotNull(dao.find(activeOnce.id)).isEnabled)
+        assertFalse(checkNotNull(dao.find(addedOnceWhileRevoked.id)).isEnabled)
+        val nextMonday = ZonedDateTime.parse("2026-12-21T08:00:00+09:00[Asia/Seoul]")
+            .toInstant().toEpochMilli()
+        val recoveredRepeat = checkNotNull(dao.find(activeRepeat.id))
+        assertTrue(recoveredRepeat.isEnabled)
+        assertEquals(nextMonday, recoveredRepeat.triggerAtMillis)
+        assertEquals(mapOf((activeRepeat.id to recoveredRepeat.revision) to nextMonday), alarms.active)
+    }
+
+    @Test
+    fun expiredActiveOneTimeBellRetiresEvenIfFirstReconcileRunsAfterExpiryWithoutPermission() = runBlocking {
+        val activeOnce = repository.add("1회 종소리", 8, 0, emptySet())
+        alarms.active.clear()
+        alarms.permission = false
+
+        // Jump straight past 08:00 + 60s delivery window before any reconcile runs.
+        now = ZonedDateTime.parse("2026-12-14T08:05:00+09:00[Asia/Seoul]")
+        val result = repository.reconcile()
+        assertTrue(result.blockedIds.isEmpty())
+        assertTrue(result.newlyBlockedIds.isEmpty())
+
+        val retired = checkNotNull(dao.find(activeOnce.id))
+        assertFalse(retired.isEnabled)
+        assertEquals(ScheduleFailureReason.NONE, retired.failureReason)
+        assertNull(retired.triggerAtMillis)
+        assertNull(retired.pendingTriggerAtMillis)
+
+        // Granting permission later must not resurrect the retired one-time bell.
+        alarms.permission = true
+        assertTrue(repository.reconcile(rearmInDeliveryWindow = true).blockedIds.isEmpty())
+        assertFalse(checkNotNull(dao.find(activeOnce.id)).isEnabled)
+        assertTrue(alarms.active.isEmpty())
+    }
+
+    @Test
+    fun permissionRecoveryWithinDeliveryWindowRestoresOneTimeBellAndDoesNotResurrectAfterConsume() = runBlocking {
+        val dueOnce = repository.add("정각 1회", 8, 0, emptySet())
+        val futureOnce = repository.add("미래 1회", 8, 10, emptySet())
+        val expectedDueTrigger = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
+            .toInstant().toEpochMilli()
+        val expectedFutureTrigger = ZonedDateTime.parse("2026-12-14T08:10:00+09:00[Asia/Seoul]")
+            .toInstant().toEpochMilli()
+
+        alarms.permission = false
+        alarms.active.clear()
+        repository.reconcile()
+
+        // Permission restored 25 seconds past 08:00 (still inside the 60s delivery window).
+        now = ZonedDateTime.parse("2026-12-14T08:00:25+09:00[Asia/Seoul]")
+        alarms.permission = true
+        assertTrue(repository.reconcile(rearmInDeliveryWindow = true).blockedIds.isEmpty())
+
+        val recoveredDue = checkNotNull(dao.find(dueOnce.id))
+        val recoveredFuture = checkNotNull(dao.find(futureOnce.id))
+        assertTrue(recoveredDue.isEnabled)
+        assertEquals(expectedDueTrigger, recoveredDue.triggerAtMillis)
+        assertTrue(recoveredFuture.isEnabled)
+        assertEquals(expectedFutureTrigger, recoveredFuture.triggerAtMillis)
+
+        // The due bell plays and retires.
+        assertTrue(repository.consume(dueOnce.id, recoveredDue.revision))
+        assertFalse(checkNotNull(dao.find(dueOnce.id)).isEnabled)
+
+        // Subsequent reconcile (e.g. onSettingsResult after broadcast recovery) must not re-enable it.
+        assertTrue(repository.reconcile(rearmInDeliveryWindow = true).blockedIds.isEmpty())
+        assertFalse(checkNotNull(dao.find(dueOnce.id)).isEnabled)
+        assertEquals(
+            mapOf((futureOnce.id to recoveredFuture.revision) to expectedFutureTrigger),
+            alarms.active
+        )
+    }
+
+    @Test
+    fun backgroundRevocationFollowedByGrantInDeliveryWindowRearmsActiveBellOnly() = runBlocking {
+        val activeOnce = repository.add("활성 1회", 8, 0, emptySet())
+        val disabled = repository.add("꺼짐", 8, 0, emptySet())
+        repository.setEnabled(disabled.id, false)
+        val initialRev = checkNotNull(dao.find(activeOnce.id)).revision
+        val expectedTrigger = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
+            .toInstant().toEpochMilli()
+
+        // System clears AlarmManager entries on revocation while app is closed (DB still enabled).
+        alarms.active.clear()
+        alarms.permission = false
+
+        // Permission is granted back at 08:00:15 without opening the app in between.
+        now = ZonedDateTime.parse("2026-12-14T08:00:15+09:00[Asia/Seoul]")
+        alarms.permission = true
+        assertTrue(repository.reconcile(rearmInDeliveryWindow = true).blockedIds.isEmpty())
+
+        assertEquals(mapOf((activeOnce.id to initialRev) to expectedTrigger), alarms.active)
+        assertFalse(checkNotNull(dao.find(disabled.id)).isEnabled)
+    }
+
+    @Test
+    fun toctouPermissionDeniedDuringScheduleIsTrackedDistinctFromSchedulerError() = runBlocking {
+        // Simulate canSchedule() returning true, then setAlarmClock() throwing SecurityException.
+        alarms.forcedResult = ScheduleResult.PERMISSION_DENIED
+        val blocked = repository.add("경합 실패", 8, 0, setOf(DayOfWeek.MONDAY))
+        assertFalse(blocked.isEnabled)
+        assertEquals(ScheduleFailureReason.PERMISSION_DENIED, blocked.failureReason)
+
+        // Simulate non-permission scheduler failure while permission is granted.
+        alarms.forcedResult = ScheduleResult.FAILED
+        val sysFailed = repository.add("시스템 오류", 8, 30, setOf(DayOfWeek.MONDAY))
+        assertFalse(sysFailed.isEnabled)
+        assertEquals(ScheduleFailureReason.SCHEDULER_ERROR, sysFailed.failureReason)
+
+        // When scheduling succeeds again, recovery restores ONLY the permission-denied bell.
+        alarms.forcedResult = null
+        assertTrue(repository.reconcile(rearmInDeliveryWindow = true).blockedIds.isEmpty())
+        assertTrue(checkNotNull(dao.find(blocked.id)).isEnabled)
+        assertFalse(checkNotNull(dao.find(sysFailed.id)).isEnabled)
+        assertEquals(ScheduleFailureReason.SCHEDULER_ERROR, checkNotNull(dao.find(sysFailed.id)).failureReason)
+    }
+
+    @Test
+    fun consumeAndFailDeliveryDistinguishPermissionDeniedFromSchedulerError() = runBlocking {
+        val permBell = repository.add("권한 부족 반복", 8, 0, setOf(DayOfWeek.MONDAY))
+        val errBell = repository.add("시스템 실패 반복", 8, 0, setOf(DayOfWeek.MONDAY))
+        val permRev = checkNotNull(dao.find(permBell.id)).revision
+        val errRev = checkNotNull(dao.find(errBell.id)).revision
+        now = now.plusMinutes(1)
+
+        alarms.permission = false
+        assertTrue(repository.consume(permBell.id, permRev))
+        assertEquals(ScheduleFailureReason.PERMISSION_DENIED, checkNotNull(dao.find(permBell.id)).failureReason)
+
+        alarms.permission = true
+        alarms.accept = false
+        repository.failDelivery(errBell.id, errRev)
+        assertEquals(ScheduleFailureReason.SCHEDULER_ERROR, checkNotNull(dao.find(errBell.id)).failureReason)
+
+        // Permission recovery restores only the permission-denied repeating bell.
+        alarms.accept = true
+        assertTrue(repository.reconcile(rearmInDeliveryWindow = true).blockedIds.isEmpty())
+        assertTrue(checkNotNull(dao.find(permBell.id)).isEnabled)
+        assertFalse(checkNotNull(dao.find(errBell.id)).isEnabled)
+    }
+
+    @Test
+    fun reconcileCanResumeAfterCancellationBetweenBellsWithoutDuplicateAlarms() = runBlocking {
+        alarms.permission = false
+        val first = repository.add("첫째", 8, 0, setOf(DayOfWeek.MONDAY))
+        val second = repository.add("둘째", 9, 0, setOf(DayOfWeek.MONDAY))
+        val manual = repository.add("직접 끔", 10, 0, setOf(DayOfWeek.MONDAY))
+        repository.setEnabled(manual.id, false)
+
+        alarms.permission = true
+        val firstRecovered = CompletableDeferred<Unit>()
+        val allowContinue = CompletableDeferred<Unit>()
+        alarms.onSchedule = { id, _ ->
+            if (id == first.id && !firstRecovered.isCompleted) {
+                firstRecovered.complete(Unit)
+                runBlocking { withTimeout(10_000) { allowContinue.await() } }
+            }
+        }
+
+        val job = launch {
+            repository.reconcile(rearmInDeliveryWindow = true)
+        }
+        try {
+            withTimeout(10_000) { firstRecovered.await() }
+            job.cancel(CancellationException("Job stopped by system"))
+            allowContinue.complete(Unit)
+            withTimeout(10_000) { job.join() }
+        } finally {
+            allowContinue.complete(Unit)
+            alarms.onSchedule = null
+        }
+
+        val firstMid = checkNotNull(dao.find(first.id))
+        assertTrue(firstMid.isEnabled)
+        assertEquals(ScheduleFailureReason.PERMISSION_DENIED, checkNotNull(dao.find(second.id)).failureReason)
+        assertEquals(ScheduleFailureReason.NONE, checkNotNull(dao.find(manual.id)).failureReason)
+
+        // Resumed job finishes recovering remaining permission-blocked bells without touching manual.
+        assertTrue(repository.reconcile(rearmInDeliveryWindow = true).blockedIds.isEmpty())
+
+        val firstFinal = checkNotNull(dao.find(first.id))
+        val secondFinal = checkNotNull(dao.find(second.id))
+        val manualFinal = checkNotNull(dao.find(manual.id))
+        assertEquals(firstMid.revision, firstFinal.revision)
+        assertTrue(secondFinal.isEnabled)
+        assertFalse(manualFinal.isEnabled)
+        assertEquals(
+            setOf(first.id to firstFinal.revision, second.id to secondFinal.revision),
+            alarms.active.keys
+        )
+    }
+
+    @Test
+    fun bootWithoutPermissionMarksPermissionBlockedAndRecoversWhenPermissionReturns() = runBlocking {
+        val validOnce = repository.add("유효 1회", 9, 0, emptySet())
+        val expiredOnce = repository.add("만료 1회", 8, 0, emptySet())
+        val manualDisabled = repository.add("직접 끔", 10, 0, emptySet())
+        repository.setEnabled(manualDisabled.id, false)
+
+        alarms.active.clear()
+        alarms.permission = false
+        now = ZonedDateTime.parse("2026-12-14T08:05:00+09:00[Asia/Seoul]")
+
+        val bootBlocked = repository.reconcile(afterBoot = true)
+        assertEquals(listOf(validOnce.id), bootBlocked.blockedIds)
+        assertEquals(listOf(validOnce.id), bootBlocked.newlyBlockedIds)
+        assertEquals(ScheduleFailureReason.PERMISSION_DENIED, checkNotNull(dao.find(validOnce.id)).failureReason)
+        assertEquals(ScheduleFailureReason.NONE, checkNotNull(dao.find(expiredOnce.id)).failureReason)
+        assertEquals(ScheduleFailureReason.NONE, checkNotNull(dao.find(manualDisabled.id)).failureReason)
+
+        // Simulate OS upgrade to Android 13 (USE_EXACT_ALARM) or user granting permission before next boot/reconcile.
+        alarms.permission = true
+        assertTrue(repository.reconcile(afterBoot = true).blockedIds.isEmpty())
+        assertTrue(checkNotNull(dao.find(validOnce.id)).isEnabled)
+        assertFalse(checkNotNull(dao.find(expiredOnce.id)).isEnabled)
+        assertFalse(checkNotNull(dao.find(manualDisabled.id)).isEnabled)
     }
 
     @Test
@@ -799,6 +1156,9 @@ class BellRepositoryUnitTest {
         override suspend fun enabled(): List<BellEntity> =
             synchronized(rows) { rows.values.filter { it.isEnabled } }
 
+        override suspend fun activeOrFailedWith(reason: ScheduleFailureReason): List<BellEntity> =
+            synchronized(rows) { rows.values.filter { it.isEnabled || it.failureReason == reason } }
+
         override suspend fun insert(bell: BellEntity): Long = synchronized(rows) {
             val id = if (bell.id == 0L) nextId++ else bell.id
             rows[id] = bell.copy(id = id)
@@ -821,15 +1181,18 @@ class BellRepositoryUnitTest {
         val active = mutableMapOf<Pair<Long, Long>, Long>()
         var accept = true
         var permission = true
+        var forcedResult: ScheduleResult? = null
         var onSchedule: ((Long, Long) -> Unit)? = null
 
         override fun canSchedule() = permission
 
-        override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): Boolean {
-            if (!accept || !permission) return false
+        override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): ScheduleResult {
+            forcedResult?.let { return it }
+            if (!permission) return ScheduleResult.PERMISSION_DENIED
+            if (!accept) return ScheduleResult.FAILED
             active[id to revision] = triggerAtMillis
             onSchedule?.invoke(id, revision)
-            return true
+            return ScheduleResult.SCHEDULED
         }
 
         override fun cancel(id: Long, revision: Long) {
