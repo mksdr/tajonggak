@@ -2,7 +2,6 @@ package com.mksdr.tajonggak
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -12,8 +11,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.core.net.toUri
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mksdr.tajonggak.ui.theme.타종각Theme
 
 class MainActivity : ComponentActivity() {
@@ -27,11 +27,11 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             타종각Theme {
-                val bells by viewModel.bells.collectAsState()
-                val needsAccess by viewModel.needsAccess.collectAsState()
+                val bells by viewModel.bells.collectAsStateWithLifecycle(initialValue = emptyList())
+                val pendingIds by viewModel.pendingIds.collectAsStateWithLifecycle()
                 BellScreen(
                     bells = bells,
-                    needsAccess = needsAccess,
+                    needsAccess = pendingIds.isNotEmpty(),
                     onAdd = viewModel::add,
                     onToggle = viewModel::setEnabled,
                     onDelete = viewModel::delete,
@@ -45,7 +45,7 @@ class MainActivity : ComponentActivity() {
     private fun openAlarmSettings() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val intent = Intent(
-                Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")
+                Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, "package:$packageName".toUri()
             )
             try {
                 alarmSettings.launch(intent)

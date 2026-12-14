@@ -4,11 +4,10 @@ import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.os.Build
-import java.time.DayOfWeek
+import android.util.Log
+import androidx.core.net.toUri
 import java.time.ZonedDateTime
-import kotlin.random.Random
 
 internal fun BellItem.nextTrigger(now: ZonedDateTime): ZonedDateTime {
     // Include day 7 when today's only selected time has already passed.
@@ -19,66 +18,65 @@ internal fun BellItem.nextTrigger(now: ZonedDateTime): ZonedDateTime {
         .first { it.isAfter(now) }
 }
 
-class BellScheduler(private val context: Context) {
+internal interface AlarmScheduler {
+    fun canSchedule(): Boolean
+    fun schedule(id: Long, revision: Long, triggerAtMillis: Long): Boolean
+    fun cancel(id: Long, revision: Long)
+}
+
+internal class BellScheduler(private val context: Context) : AlarmScheduler {
     private val alarms = context.getSystemService(AlarmManager::class.java)!!
 
-    fun canSchedule(): Boolean =
+    override fun canSchedule(): Boolean =
         Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarms.canScheduleExactAlarms()
 
-    private fun intentFor(id: Long) = Intent(context, BellReceiver::class.java).apply {
-        data = Uri.parse("bell://${context.packageName}/$id")
+    // A distinct identity prevents an already dispatched intent from adopting a new revision.
+    private fun operation(id: Long, revision: Long, flags: Int): PendingIntent? {
+        val intent = Intent(context, BellReceiver::class.java).apply {
+            data = "bell://${context.packageName}/$id/$revision".toUri()
+        }
+        return PendingIntent.getBroadcast(context, 0, intent, flags or PendingIntent.FLAG_IMMUTABLE)
     }
 
-    fun schedule(bell: BellItem): Boolean {
-        if (!canSchedule()) return false
-        val intent = intentFor(bell.id).apply {
-            putExtra("process", processId)
-            putExtra("name", bell.name)
-            putExtra("hour", bell.hour)
-            putExtra("minute", bell.minute)
-            putExtra("days", bell.selectedDays.map { it.value }.toIntArray())
+    // Shared activity intent for system alarm UI; never cancelled with an individual bell.
+    private fun showIntent(): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
-        val operation = PendingIntent.getBroadcast(
-            context, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        return PendingIntent.getActivity(
+            context,
+            0,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val next = bell.nextTrigger(ZonedDateTime.now())
+    }
+
+    override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): Boolean {
+        if (!canSchedule()) return false
         return try {
-            alarms.setExactAndAllowWhileIdle(
-                AlarmManager.RTC_WAKEUP, next.toInstant().toEpochMilli(), operation
-            )
+            val alarm = checkNotNull(operation(id, revision, 0))
+            // Alarm clocks avoid Doze's 9-minute idle throttling that would exceed the 60s window.
+            val info = AlarmManager.AlarmClockInfo(triggerAtMillis, showIntent())
+            alarms.setAlarmClock(info, alarm)
             true
-        } catch (_: SecurityException) {
-            // Access can change between the permission check and the system call.
-            operation.cancel()
+        } catch (error: RuntimeException) {
+            // Permission can change during registration. The system also limits pending alarms.
+            Log.w("BellScheduler", "종소리를 예약하지 못했습니다.", error)
+            cancel(id, revision)
             false
         }
     }
 
-    fun cancel(id: Long) {
-        val operation = PendingIntent.getBroadcast(
-            context, 0, intentFor(id), PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
-        ) ?: return
-        alarms.cancel(operation)
-        operation.cancel()
-    }
-
-    companion object {
-        private val processId = Random.nextLong()
-
-        internal fun resolve(intent: Intent): BellItem? {
-            val id = intent.data?.lastPathSegment?.toLongOrNull() ?: return null
-            BellRepository.find(id)?.let { return it.takeIf(BellItem::isEnabled) }
-            // Ignore a deleted item. Only recover from extras after process recreation.
-            if (intent.getLongExtra("process", processId) == processId) return null
-            return BellItem(
-                id = id,
-                name = intent.getStringExtra("name") ?: return null,
-                hour = intent.getIntExtra("hour", 0),
-                minute = intent.getIntExtra("minute", 0),
-                selectedDays = intent.getIntArrayExtra("days")
-                    ?.map { DayOfWeek.of(it) }?.toSet() ?: return null,
-                isEnabled = true
-            )
+    override fun cancel(id: Long, revision: Long) {
+        try {
+            val alarm = operation(id, revision, PendingIntent.FLAG_NO_CREATE) ?: return
+            alarms.cancel(alarm)
+            alarm.cancel()
+        } catch (error: RuntimeException) {
+            // The receiver still checks Room if the system delivers this obsolete alarm.
+            Log.w("BellScheduler", "이전 예약을 취소하지 못했습니다.", error)
         }
     }
 }
