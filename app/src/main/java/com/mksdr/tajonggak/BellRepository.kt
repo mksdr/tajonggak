@@ -86,16 +86,20 @@ internal class BellRepository(
         currentTime - trigger < DELIVERY_WINDOW_MILLIS
     }
 
-    // Called on screen entry only. A cold-start broadcast must consume its own revision first.
-    suspend fun reconcile() = change {
+    suspend fun reconcile(afterBoot: Boolean = false): List<Long> = change {
         val currentTime = now().toInstant().toEpochMilli()
         dao.enabled().mapNotNull { bell ->
+            val canSchedule = alarms.canSchedule()
+            // Leave permission recovery to the UI so it can show which bells need access.
+            if (afterBoot && !canSchedule) return@mapNotNull null
+
             val trigger = checkNotNull(bell.triggerAtMillis)
             val reconciled = when {
-                !alarms.canSchedule() -> disable(bell, failed = true)
+                !canSchedule -> disable(bell, failed = true)
                 trigger > currentTime -> rearm(bell, trigger)
-                // Leave the current occurrence available to the service during the delivery window.
                 currentTime - trigger >= DELIVERY_WINDOW_MILLIS -> advance(bell)
+                // After boot, even an occurrence within the delivery window needs a new alarm.
+                afterBoot -> rearm(bell, trigger)
                 else -> bell
             }
             reconciled.id.takeIf { reconciled.scheduleFailed && !alarms.canSchedule() }

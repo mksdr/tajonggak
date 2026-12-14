@@ -357,6 +357,41 @@ class BellRepositoryTest {
         assertTrue(checkNotNull(db.bells().find(weekly.id)).scheduleFailed)
     }
 
+    @Test
+    fun bootRestoresFutureAndRecentlyDueAlarmsAfterSystemSchedulesAreCleared() = runBlocking {
+        val due = repository.add("정각", 8, 0, emptySet())
+        val future = repository.add("매주", 8, 15, setOf(DayOfWeek.MONDAY))
+        val disabled = repository.add("꺼짐", 8, 30, emptySet())
+        repository.setEnabled(disabled.id, false)
+        val expected = alarms.active.toMap()
+        alarms.active.clear()
+        reopen()
+        now = now.plusMinutes(1).plusSeconds(1)
+
+        repository.reconcile(afterBoot = true)
+        repository.reconcile(afterBoot = true)
+
+        assertEquals(expected, alarms.active)
+        val dueRevision = expected.keys.single { it.first == due.id }.second
+        assertTrue(repository.consume(due.id, dueRevision))
+        assertFalse(repository.consume(due.id, dueRevision))
+        assertEquals(future.id, alarms.active.keys.single().first)
+    }
+
+    @Test
+    fun bootWithoutExactAlarmAccessLeavesPermissionRecoveryToTheScreen() = runBlocking {
+        val bell = repository.add("아침", 8, 0, emptySet())
+        alarms.active.clear()
+        alarms.permission = false
+        reopen()
+
+        repository.reconcile(afterBoot = true)
+
+        assertTrue(alarms.active.isEmpty())
+        assertEquals(bell, repository.bells.first().single())
+        assertEquals(listOf(bell.id), repository.reconcile())
+    }
+
     private class InterruptedRegistration : RuntimeException()
 
     private class TestAlarms : AlarmScheduler {
