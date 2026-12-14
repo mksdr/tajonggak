@@ -535,4 +535,63 @@ class BellViewModelTest {
             assertTrue(active.isEmpty())
         }
     }
+
+    @Test
+    fun onResumeRearmsActiveBellInDeliveryWindowAfterBackgroundRevocationAndGrant() {
+        var access = true
+        var currentNow = ZonedDateTime.parse("2026-12-14T07:59:00+09:00[Asia/Seoul]")
+        val active = mutableMapOf<Pair<Long, Long>, Long>()
+        val alarms = object : AlarmScheduler {
+            override fun canSchedule() = access
+            override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): ScheduleResult {
+                if (!access) return ScheduleResult.PERMISSION_DENIED
+                active[id to revision] = triggerAtMillis
+                return ScheduleResult.SCHEDULED
+            }
+
+            override fun cancel(id: Long, revision: Long) {
+                active.remove(id to revision)
+            }
+        }
+        var activeId = 0L
+        var activeRevision = 0L
+        var disabledId = 0L
+        var repo: BellRepository? = null
+        val expectedTrigger = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
+            .toInstant().toEpochMilli()
+
+        withViewModel(alarms, now = { currentNow }, prepare = { repository ->
+            repo = repository
+            activeId = repository.add("정각 1회", 8, 0, emptySet()).id
+            activeRevision = checkNotNull(db.bells().find(activeId)).revision
+            disabledId = repository.add("직접 끔", 8, 0, emptySet()).id
+            repository.setEnabled(disabledId, false)
+        }) {
+            finishActions()
+
+            // Revoke permission in background (OS clears AlarmManager entries while DB stays enabled),
+            // then restore permission inside the 60s delivery window and resume before JobService runs.
+            access = false
+            active.clear()
+            currentNow = ZonedDateTime.parse("2026-12-14T08:00:15+09:00[Asia/Seoul]")
+            access = true
+
+            onResume()
+            finishActions()
+
+            assertTrue(pendingIds.value.isEmpty())
+            assertEquals(mapOf((activeId to activeRevision) to expectedTrigger), active)
+            assertFalse(checkNotNull(db.bells().find(disabledId)).isEnabled)
+
+            // Once consumed, another onResume() must not resurrect the retired one-time bell.
+            val r = checkNotNull(repo)
+            active.remove(activeId to activeRevision)
+            assertTrue(r.consume(activeId, activeRevision))
+            onResume()
+            finishActions()
+
+            assertFalse(checkNotNull(db.bells().find(activeId)).isEnabled)
+            assertTrue(active.isEmpty())
+        }
+    }
 }

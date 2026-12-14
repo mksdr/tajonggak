@@ -23,7 +23,7 @@ class BellViewModel internal constructor(
 
     init {
         mutate {
-            val result = repository.reconcile()
+            val result = repository.reconcile(rearmInDeliveryWindow = repository.canSchedule())
             if (result.blockedIds.isNotEmpty()) {
                 state["pendingIds"] =
                     (pendingIds.value.toList() + result.blockedIds).distinct().toLongArray()
@@ -77,7 +77,7 @@ class BellViewModel internal constructor(
     }
 
     fun onResume() = mutate {
-        val result = repository.reconcile(rearmInDeliveryWindow = false)
+        val result = repository.reconcile(rearmInDeliveryWindow = repository.canSchedule())
         if (result.blockedIds.isEmpty()) {
             dismissAccess()
         } else {
