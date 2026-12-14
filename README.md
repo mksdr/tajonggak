@@ -1,0 +1,116 @@
+# 타종각 (Tajonggak)
+
+[![Android CI](https://github.com/mksdr/tajonggak/actions/workflows/ci.yml/badge.svg)](https://github.com/mksdr/tajonggak/actions/workflows/ci.yml)
+[![License: MPL 2.0](https://img.shields.io/badge/License-MPL_2.0-brightgreen.svg)](LICENSE)
+
+지정한 시각과 요일에 맞춰 5초 동안 종소리를 울려 주는 Android 앱입니다. 집에서도 학교 시간표나 수능 시간표에 맞춰 생활하고 연습할 수 있도록 돕는 것을 목표로 합니다.
+
+## 주요 기능
+
+- **종소리 등록 및 관리**: 이름, 24시간제 시각, 반복 요일을 설정해 종소리를 추가하고 스위치로 개별 활성/비활성화하거나 삭제할 수 있습니다.
+- **1회 및 매주 반복 지원**: 요일을 선택하지 않으면 가장 가까운 해당 시각에 한 번만 울린 뒤 자동으로 꺼지며, 요일을 선택하면 지정한 요일마다 매주 반복됩니다.
+- **Room 영속 저장 및 예약 정합성 관리**: 종소리 목록과 예약 상태(예약 시각, 리비전, 예약 실패 여부)를 Room 데이터베이스(`bells.db`)에 저장하고, 리비전 검증과 60초 재생 허용 창을 통해 조기 수신·지연 만료·중복 재생을 방지합니다.
+- **Doze 대응 및 재부팅 복구**: `AlarmManager.setAlarmClock`을 사용해 Doze 모드에서도 정시에 종소리가 울리도록 예약하며, 기기 재부팅 시 `BOOT_COMPLETED`를 수신해 활성 종소리를 자동으로 재예약합니다.
+- **포그라운드 서비스 기반 5초 알람 재생**: 알람 수신 후 `mediaPlayback` 포그라운드 서비스(`BellPlaybackService`)로 재생을 인계해 기기의 기본 알람음(알람음을 불러올 수 없는 경우 기본 벨소리)을 알람 오디오 스트림(`USAGE_ALARM`)으로 5초간 재생한 뒤 자동 종료합니다.
+- **정확한 알람 권한 관리**: Android 13(API 33) 이상에서는 `USE_EXACT_ALARM`, Android 12/12L(API 31–32)에서는 `SCHEDULE_EXACT_ALARM` 권한을 사용하며, 권한이 없거나 회수된 경우 설정 화면 이동 다이얼로그와 실패 상태 안내를 통해 복구를 지원합니다.
+
+## 기술 스택 및 요구 사양
+
+| 항목 | 구성 |
+| --- | --- |
+| 패키지명 | `com.mksdr.tajonggak` |
+| Android SDK | `minSdk 26` (Android 8.0) / `compileSdk 37` / `targetSdk 37` |
+| 언어 | Kotlin `2.2.10` (Java 11 바이트코드 호환) |
+| UI / Lifecycle | Jetpack Compose (BOM `2026.02.01`), Material 3, AndroidX Lifecycle `2.11.1` |
+| 데이터 저장 | Room `2.8.5`, KSP `2.3.15` (스키마 내보내기: `app/schemas/`) |
+| 빌드 도구 | Android Gradle Plugin `9.5.3`, Gradle `9.6.0` (Daemon JVM: JDK 25) |
+
+## 프로젝트 구조
+
+```text
+.
+├── .github/
+│   └── workflows/
+│       └── ci.yml                       # GitHub Actions CI 워크플로
+├── app/
+│   ├── build.gradle.kts                 # 앱 모듈 Gradle·Room·KSP 설정
+│   ├── schemas/                         # Room 데이터베이스 스키마 스냅샷
+│   └── src/
+│       ├── main/
+│       │   ├── AndroidManifest.xml
+│       │   └── java/com/mksdr/tajonggak/
+│       │       ├── BellApplication.kt       # Room DB 및 BellRepository 초기화
+│       │       ├── MainActivity.kt          # 진입점 및 정확한 알람 설정 화면 연동
+│       │       ├── BellScreen.kt            # Jetpack Compose 메인 UI 및 종소리 추가 다이얼로그
+│       │       ├── BellViewModel.kt         # 화면 상태·권한 복구 대기열 및 순차 상태 갱신
+│       │       ├── BellItem.kt              # UI 도메인 모델
+│       │       ├── BellEntity.kt            # Room 엔티티 및 요일 비트마스크 변환
+│       │       ├── BellDao.kt               # Room DAO
+│       │       ├── BellDatabase.kt          # Room 데이터베이스 정의
+│       │       ├── BellRepository.kt        # 알람 예약·소비·실패 처리 및 상태 복구(reconcile)
+│       │       ├── BellScheduler.kt         # AlarmManager.setAlarmClock 예약/취소 및 다음 시각 계산
+│       │       ├── BellReceiver.kt          # 알람 수신 및 재생 서비스 인계
+│       │       ├── BellBootReceiver.kt      # 재부팅(BOOT_COMPLETED) 후 알람 복구
+│       │       ├── BellPlaybackService.kt   # mediaPlayback 포그라운드 서비스 기반 5초 재생
+│       │       └── ui/theme/                # Material 3 색상·타이포그래피·테마
+│       ├── test/                            # JVM 단위 테스트 (BellTimeTest, BellRepositoryUnitTest 등)
+│       └── androidTest/                     # Android 계측 테스트 (Room·Scheduler·ViewModel 테스트)
+├── gradle/
+│   ├── gradle-daemon-jvm.properties     # Gradle Daemon JVM(JDK 25) 설정
+│   └── libs.versions.toml               # 의존성 버전 카탈로그
+├── LICENSE                              # Mozilla Public License 2.0
+├── README.md
+└── ROADMAP.md
+```
+
+## 개발 환경 및 빌드
+
+### 사전 요구 사항
+
+- Android Studio 및 Android SDK Platform 37
+- JDK 25 (`gradle/gradle-daemon-jvm.properties`와 Foojay Toolchain Resolver를 통해 Gradle Daemon JVM으로 지정됨)
+- 로컬 Android SDK 경로가 설정된 `local.properties` (Android Studio에서 프로젝트를 열면 자동 생성됩니다)
+
+### 저장소 클론
+
+```bash
+git clone https://github.com/mksdr/tajonggak.git
+cd tajonggak
+```
+
+### 주요 Gradle 명령어
+
+Windows PowerShell 환경에서는 `./gradlew` 대신 `.\gradlew.bat`를 사용하세요.
+
+```bash
+# 단위 테스트 실행
+./gradlew testDebugUnitTest
+
+# Android Lint 검사
+./gradlew lintDebug
+
+# Debug APK 빌드
+./gradlew assembleDebug
+
+# Release APK 빌드 (R8 최적화 포함)
+./gradlew assembleRelease
+
+# 계측 테스트 실행 (연결된 Android 기기 또는 에뮬레이터 필요)
+./gradlew connectedDebugAndroidTest
+```
+
+## CI 워크플로
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml)은 `master` 브랜치에 대한 `push`·`pull_request`와 모든 브랜치에서의 수동 실행(`workflow_dispatch`) 시 아래 항목을 자동으로 검증합니다.
+
+1. 단위 테스트 (`testDebugUnitTest`)
+2. Android Lint (`lintDebug`)
+3. Debug / Release 빌드 (`assembleDebug`, `assembleRelease`)
+
+## 로드맵
+
+향후 마일스톤과 개발 계획은 [ROADMAP.md](ROADMAP.md)에서 관리합니다.
+
+## 라이선스
+
+이 프로젝트는 [Mozilla Public License Version 2.0 (MPL-2.0)](LICENSE) 하에 배포됩니다. 자세한 내용은 [LICENSE](LICENSE) 파일을 참고하세요.
