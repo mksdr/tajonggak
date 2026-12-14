@@ -1,0 +1,27 @@
+package com.mksdr.tajonggak
+
+import androidx.room.Entity
+import androidx.room.PrimaryKey
+import java.time.DayOfWeek
+
+// ISO weekday numbers are stable across locales. Zero means a one-time alarm.
+internal fun Set<DayOfWeek>.toDaysMask(): Int =
+    fold(0) { mask, day -> mask or (1 shl (day.value - 1)) }
+
+internal fun Int.toDays(): Set<DayOfWeek> =
+    DayOfWeek.values().filterTo(mutableSetOf()) { this and (1 shl (it.value - 1)) != 0 }
+
+@Entity(tableName = "bells")
+internal data class BellEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    val hour: Int,
+    val minute: Int,
+    val daysMask: Int,
+    val isEnabled: Boolean = false,
+    val triggerAtMillis: Long? = null,
+    val revision: Long = 0,
+    val scheduleFailed: Boolean = false
+) {
+    fun toItem() = BellItem(id, name, hour, minute, daysMask.toDays(), isEnabled, scheduleFailed)
+}

@@ -2,53 +2,71 @@ package com.mksdr.tajonggak
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.viewModelScope
 import java.time.DayOfWeek
-import kotlin.random.Random
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
-class BellViewModel(application: Application) : AndroidViewModel(application) {
-    private val scheduler = BellScheduler(application)
-    val bells = BellRepository.bells
+class BellViewModel internal constructor(
+    application: Application,
+    private val state: SavedStateHandle,
+    private val repository: BellRepository
+) : AndroidViewModel(application) {
+    constructor(application: Application, state: SavedStateHandle) :
+        this(application, state, (application as BellApplication).repository)
 
-    private val _needsAccess = MutableStateFlow(false)
-    val needsAccess = _needsAccess.asStateFlow()
-    private var pendingId: Long? = null
+    private val mutations = Mutex()
+    val bells = repository.bells
+    val pendingIds = state.getStateFlow("pendingIds", longArrayOf())
 
-    fun add(name: String, hour: Int, minute: Int, days: Set<DayOfWeek>) {
-        val bell = BellItem(Random.nextLong(), name.trim(), hour, minute, days.toSet(), false)
-        BellRepository.save(bell)
-        setEnabled(bell.id, true)
-    }
-
-    fun delete(id: Long) {
-        scheduler.cancel(id)
-        BellRepository.delete(id)
-        if (pendingId == id) dismissAccess()
-    }
-
-    fun setEnabled(id: Long, enabled: Boolean) {
-        val bell = BellRepository.find(id) ?: return
-        if (!enabled) {
-            scheduler.cancel(id)
-            if (pendingId == id) dismissAccess()
-        } else if (!scheduler.schedule(bell)) {
-            BellRepository.save(bell.copy(isEnabled = false))
-            pendingId = id
-            _needsAccess.value = true
-            return
+    init {
+        mutate {
+            val blockedIds = repository.reconcile()
+            if (blockedIds.isNotEmpty()) {
+                state["pendingIds"] = (pendingIds.value.toList() + blockedIds).distinct().toLongArray()
+            }
         }
-        BellRepository.save(bell.copy(isEnabled = enabled))
+    }
+
+    // Keep each permission result in the same order as the user actions that produced it.
+    private fun mutate(action: suspend () -> Unit) {
+        viewModelScope.launch { mutations.withLock { action() } }
+    }
+
+    fun add(name: String, hour: Int, minute: Int, days: Set<DayOfWeek>) = mutate {
+        val bell = repository.add(name, hour, minute, days)
+        updateAccess(bell.id, bell)
+    }
+
+    fun delete(id: Long) = mutate {
+        repository.delete(id)
+        updateAccess(id, null)
+    }
+
+    fun setEnabled(id: Long, enabled: Boolean) = mutate {
+        updateAccess(id, repository.setEnabled(id, enabled))
+    }
+
+    private fun updateAccess(id: Long, bell: BellItem?) {
+        val ids = pendingIds.value
+        if (bell?.scheduleFailed == true && !repository.canSchedule()) {
+            if (id !in ids) state["pendingIds"] = ids + id
+        } else if (id in ids) {
+            state["pendingIds"] = ids.filterNot { it == id }.toLongArray()
+        }
     }
 
     fun dismissAccess() {
-        _needsAccess.value = false
-        pendingId = null
+        state["pendingIds"] = longArrayOf()
     }
 
-    fun onSettingsResult() {
-        val id = pendingId ?: return
+    fun onSettingsResult() = mutate {
+        val ids = pendingIds.value
         dismissAccess()
-        if (scheduler.canSchedule()) setEnabled(id, true)
+        if (repository.canSchedule()) {
+            for (id in ids) updateAccess(id, repository.setEnabled(id, true))
+        }
     }
 }
