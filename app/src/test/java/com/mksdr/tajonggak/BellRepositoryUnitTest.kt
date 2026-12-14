@@ -3,10 +3,13 @@ package com.mksdr.tajonggak
 import java.time.DayOfWeek
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -514,6 +517,8 @@ class BellRepositoryUnitTest {
         )
 
         // Eastward: UTC (+00:00) -> Asia/Seoul (+09:00) at 2026-12-14T07:00:00Z (= 16:00 KST).
+        // The stored one-time trigger (08:00Z) is still 1 hour in the future (> 07:00Z), so it
+        // has not elapsed and recalculates to the next local 08:00 in Asia/Seoul (tomorrow).
         now = ZonedDateTime.parse("2026-12-14T07:00:00Z[UTC]")
         repository.recalculateForTimeChange(ZoneId.of("Asia/Seoul"))
 
@@ -713,6 +718,66 @@ class BellRepositoryUnitTest {
         assertFalse(repository.isCurrent(bell.id, initial.revision))
     }
 
+    @Test
+    fun recalculateForTimeChangeCanResumeAfterCancellationBetweenBells() = runBlocking {
+        val first = repository.add("첫째", 8, 0, setOf(DayOfWeek.MONDAY))
+        val second = repository.add("둘째", 9, 0, setOf(DayOfWeek.MONDAY))
+        val third = repository.add("셋째", 10, 0, setOf(DayOfWeek.MONDAY))
+        val firstInitialRev = checkNotNull(dao.find(first.id)).revision
+        val secondInitial = checkNotNull(dao.find(second.id))
+        val thirdInitial = checkNotNull(dao.find(third.id))
+
+        now = now.withZoneSameInstant(ZoneId.of("UTC"))
+        val firstRescheduled = CompletableDeferred<Unit>()
+        val allowContinue = CompletableDeferred<Unit>()
+        alarms.onSchedule = { id, _ ->
+            if (id == first.id && !firstRescheduled.isCompleted) {
+                firstRescheduled.complete(Unit)
+                runBlocking { allowContinue.await() }
+            }
+        }
+
+        val job = launch {
+            repository.recalculateForTimeChange()
+        }
+        firstRescheduled.await()
+        // Simulate JobService.onStopJob cancelling after the first bell enters its atomic change.
+        job.cancel(CancellationException("Job stopped by system"))
+        allowContinue.complete(Unit)
+        job.join()
+        alarms.onSchedule = null
+
+        val utcEight = ZonedDateTime.parse("2026-12-14T08:00:00Z[UTC]").toInstant().toEpochMilli()
+        val utcNine = ZonedDateTime.parse("2026-12-14T09:00:00Z[UTC]").toInstant().toEpochMilli()
+        val utcTen = ZonedDateTime.parse("2026-12-14T10:00:00Z[UTC]").toInstant().toEpochMilli()
+
+        val firstMid = checkNotNull(dao.find(first.id))
+        assertEquals(utcEight, firstMid.triggerAtMillis)
+        assertEquals(firstInitialRev + 1, firstMid.revision)
+        // Remaining bells were not touched after cancellation.
+        assertEquals(secondInitial, dao.find(second.id))
+        assertEquals(thirdInitial, dao.find(third.id))
+
+        // Simulate JobScheduler rescheduling the job: already-updated bells do not duplicate.
+        repository.recalculateForTimeChange()
+
+        val firstFinal = checkNotNull(dao.find(first.id))
+        val secondFinal = checkNotNull(dao.find(second.id))
+        val thirdFinal = checkNotNull(dao.find(third.id))
+        assertEquals(firstMid.revision, firstFinal.revision)
+        assertEquals(utcEight, firstFinal.triggerAtMillis)
+        assertEquals(utcNine, secondFinal.triggerAtMillis)
+        assertEquals(utcTen, thirdFinal.triggerAtMillis)
+        assertEquals(
+            mapOf(
+                (first.id to firstFinal.revision) to utcEight,
+                (second.id to secondFinal.revision) to utcNine,
+                (third.id to thirdFinal.revision) to utcTen
+            ),
+            alarms.active
+        )
+    }
+
     private class FakeBellDao : BellDao {
         private var nextId = 1L
         private val rows = LinkedHashMap<Long, BellEntity>()
@@ -751,12 +816,14 @@ class BellRepositoryUnitTest {
         val active = mutableMapOf<Pair<Long, Long>, Long>()
         var accept = true
         var permission = true
+        var onSchedule: ((Long, Long) -> Unit)? = null
 
         override fun canSchedule() = permission
 
         override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): Boolean {
             if (!accept || !permission) return false
             active[id to revision] = triggerAtMillis
+            onSchedule?.invoke(id, revision)
             return true
         }
 

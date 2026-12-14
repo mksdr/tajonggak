@@ -1,9 +1,11 @@
 package com.mksdr.tajonggak
 
+import android.app.job.JobScheduler
+import android.app.job.JobService
 import android.content.ComponentName
 import android.content.ContextWrapper
 import android.content.Intent
-import android.content.pm.PackageManager
+import android.os.Build
 import androidx.core.net.toUri
 import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -709,8 +711,14 @@ class BellRepositoryTest {
     }
 
     @Test
-    fun timeChangeReceiverRecalculatesSchedulesForManualTimeAndTimezoneChangesWithoutDuplicates() = runBlocking {
+    fun timeChangeReceiverDispatchesDurableJobAndRecalculatesWithoutDuplicates() = runBlocking {
         val receiver = BellTimeChangeReceiver()
+        val jobService = BellTimeChangeJobService()
+        val dispatchedZones = mutableListOf<String?>()
+        val enqueue: (android.content.Context, String?) -> Boolean = { _, zoneId ->
+            dispatchedZones += zoneId
+            true
+        }
         val oncePassed = repository.add("지나갈 1회", 8, 0, emptySet())
         val weekly = repository.add("매주 월요일", 8, 0, setOf(DayOfWeek.MONDAY))
         val dailySeven = repository.add("매일 7시", 7, 0, DayOfWeek.values().toSet())
@@ -719,13 +727,15 @@ class BellRepositoryTest {
         val weeklyInitial = checkNotNull(db.bells().find(weekly.id))
         val dailyInitial = checkNotNull(db.bells().find(dailySeven.id))
 
-        // Unrelated action is ignored.
+        // Unrelated action is ignored and does not enqueue a job.
         now = ZonedDateTime.parse("2026-12-14T06:30:00+09:00[Asia/Seoul]")
-        receiver.handle(Intent(Intent.ACTION_BOOT_COMPLETED), repository)
-        assertEquals(dailyInitial.triggerAtMillis, checkNotNull(db.bells().find(dailySeven.id)).triggerAtMillis)
+        assertFalse(receiver.dispatch(context, Intent(Intent.ACTION_BOOT_COMPLETED), enqueue))
+        assertTrue(dispatchedZones.isEmpty())
 
-        // Manual backward time change pulls daily 07:00 earlier to today 07:00.
-        receiver.handle(Intent(Intent.ACTION_TIME_CHANGED), repository)
+        // Manual backward time change dispatches a job and pulls daily 07:00 earlier to today 07:00.
+        assertTrue(receiver.dispatch(context, Intent(Intent.ACTION_TIME_CHANGED), enqueue))
+        assertEquals(listOf<String?>(null), dispatchedZones)
+        jobService.execute(repository, dispatchedZones.removeLast()?.let(::parseZoneId))
         reopen()
 
         val todaySeven = ZonedDateTime.parse("2026-12-14T07:00:00+09:00[Asia/Seoul]")
@@ -736,11 +746,16 @@ class BellRepositoryTest {
 
         // Timezone change via ACTION_TIMEZONE_CHANGED extra recalculates active bells to UTC.
         val tzIntent = Intent(Intent.ACTION_TIMEZONE_CHANGED).putExtra(EXTRA_TIMEZONE, "UTC")
-        receiver.handle(tzIntent, repository)
+        assertTrue(receiver.dispatch(context, tzIntent, enqueue))
+        assertEquals(listOf<String?>("UTC"), dispatchedZones)
+        jobService.execute(repository, dispatchedZones.removeLast()?.let(::parseZoneId))
+
         // Duplicate timezone + time broadcasts must not create duplicate alarms or churn revisions.
         now = now.withZoneSameInstant(ZoneId.of("UTC"))
-        receiver.handle(tzIntent, repository)
-        receiver.handle(Intent(Intent.ACTION_TIME_CHANGED), repository)
+        assertTrue(receiver.dispatch(context, tzIntent, enqueue))
+        jobService.execute(repository, dispatchedZones.removeLast()?.let(::parseZoneId))
+        assertTrue(receiver.dispatch(context, Intent(Intent.ACTION_TIME_CHANGED), enqueue))
+        jobService.execute(repository, dispatchedZones.removeLast()?.let(::parseZoneId))
         reopen()
 
         val utcSeven = ZonedDateTime.parse("2026-12-14T07:00:00Z[UTC]").toInstant().toEpochMilli()
@@ -766,7 +781,8 @@ class BellRepositoryTest {
 
         // Manual forward time change past 08:00 UTC retires the one-time bell and advances repeating ones.
         now = ZonedDateTime.parse("2026-12-14T08:05:00Z[UTC]")
-        receiver.handle(Intent(Intent.ACTION_TIME_CHANGED), repository)
+        assertTrue(receiver.dispatch(context, Intent(Intent.ACTION_TIME_CHANGED), enqueue))
+        jobService.execute(repository, dispatchedZones.removeLast()?.let(::parseZoneId))
         reopen()
 
         val retiredOnce = checkNotNull(db.bells().find(oncePassed.id))
@@ -790,14 +806,21 @@ class BellRepositoryTest {
     }
 
     @Test
-    fun timeChangeReceiverHandlesDstTransitionAndPersistsRecalculatedTrigger() = runBlocking {
+    fun timeChangeJobServiceHandlesDstTransitionAndPersistsRecalculatedTrigger() = runBlocking {
         val receiver = BellTimeChangeReceiver()
+        val jobService = BellTimeChangeJobService()
+        var queuedZone: String? = null
         now = ZonedDateTime.parse("2026-03-07T22:00:00-05:00[America/Jamaica]")
         val morning = repository.add("아침", 8, 0, DayOfWeek.values().toSet())
 
         val dstZoneIntent = Intent(Intent.ACTION_TIMEZONE_CHANGED)
             .putExtra(EXTRA_TIMEZONE, "America/New_York")
-        receiver.handle(dstZoneIntent, repository)
+        assertTrue(receiver.dispatch(context, dstZoneIntent) { _, zoneId ->
+            queuedZone = zoneId
+            true
+        })
+        assertEquals("America/New_York", queuedZone)
+        jobService.execute(repository, queuedZone?.let(::parseZoneId))
         reopen()
 
         val edtMorning = ZonedDateTime.parse("2026-03-08T08:00:00-04:00[America/New_York]")
@@ -809,11 +832,41 @@ class BellRepositoryTest {
     }
 
     @Test
-    fun manifestRegistersTimeChangeReceiverForTimeSetAndTimezoneChanged() {
+    fun timeChangeJobServiceEnqueuesPersistedJobAndCoalescesDuplicates() {
+        val scheduler = context.getSystemService(JobScheduler::class.java)!!
+        try {
+            scheduler.cancel(TIME_CHANGE_JOB_ID)
+
+            val expeditedInfo = BellTimeChangeJobService.buildJobInfo(context, "UTC", expedited = true)
+            assertEquals(TIME_CHANGE_JOB_ID, expeditedInfo.id)
+            assertTrue(expeditedInfo.isPersisted)
+            assertEquals("UTC", expeditedInfo.extras.getString(EXTRA_TIMEZONE))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                assertTrue(expeditedInfo.isExpedited)
+            }
+
+            val fallbackInfo = BellTimeChangeJobService.buildJobInfo(context, null, expedited = false)
+            assertEquals(TIME_CHANGE_JOB_ID, fallbackInfo.id)
+            assertTrue(fallbackInfo.isPersisted)
+            assertNull(fallbackInfo.extras.getString(EXTRA_TIMEZONE))
+            assertEquals(0L, fallbackInfo.maxExecutionDelayMillis)
+
+            assertTrue(BellTimeChangeJobService.enqueue(context, "UTC"))
+            assertTrue(BellTimeChangeJobService.enqueue(context, "America/New_York"))
+            assertTrue(BellTimeChangeJobService.enqueue(context, null))
+            val scheduled = scheduler.allPendingJobs.filter { it.id == TIME_CHANGE_JOB_ID }
+            assertTrue(scheduled.size <= 1)
+        } finally {
+            scheduler.cancel(TIME_CHANGE_JOB_ID)
+        }
+    }
+
+    @Test
+    fun manifestRegistersTimeChangeReceiverAndJobService() {
         val pm = context.packageManager
-        val expectedComponent = ComponentName(context, BellTimeChangeReceiver::class.java)
-        val info = pm.getReceiverInfo(expectedComponent, 0)
-        assertFalse(info.exported)
+        val receiverComponent = ComponentName(context, BellTimeChangeReceiver::class.java)
+        val receiverInfo = pm.getReceiverInfo(receiverComponent, 0)
+        assertFalse(receiverInfo.exported)
 
         for (action in listOf(Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED)) {
             val matches = pm.queryBroadcastReceivers(Intent(action).setPackage(context.packageName), 0)
@@ -822,6 +875,11 @@ class BellRepositoryTest {
                 matches.any { it.activityInfo.name == BellTimeChangeReceiver::class.java.name }
             )
         }
+
+        val serviceComponent = ComponentName(context, BellTimeChangeJobService::class.java)
+        val serviceInfo = pm.getServiceInfo(serviceComponent, 0)
+        assertFalse(serviceInfo.exported)
+        assertEquals(JobService.PERMISSION_BIND, serviceInfo.permission)
     }
 
     private class InterruptedRegistration : RuntimeException()

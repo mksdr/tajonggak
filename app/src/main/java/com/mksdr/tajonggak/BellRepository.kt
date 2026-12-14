@@ -6,6 +6,8 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -145,46 +147,58 @@ internal class BellRepository(
     }
 
     // Recalculate active alarms from wall-clock rules when system time or time zone changes.
-    suspend fun recalculateForTimeChange(zone: ZoneId? = null): Unit = change {
+    // Acquire the mutation lock per bell so durable background jobs can stop and resume cleanly.
+    suspend fun recalculateForTimeChange(zone: ZoneId? = null) {
+        val bellIds = changes.withLock { withContext(Dispatchers.IO) { dao.enabled().map { it.id } } }
+        for (id in bellIds) {
+            currentCoroutineContext().ensureActive()
+            change {
+                val bell = dao.find(id)?.takeIf { it.isEnabled } ?: return@change
+                recalculateBell(bell, zone)
+            }
+        }
+    }
+
+    private suspend fun recalculateBell(bell: BellEntity, zone: ZoneId?) {
+        // The service handles this occurrence and any attempt to schedule its successor.
+        if (BellDelivery(bell.id, bell.revision) in queuedDeliveries) return
+
         val currentNow = now().let { if (zone != null) it.withZoneSameInstant(zone) else it }
         val currentTime = currentNow.toInstant().toEpochMilli()
-        for (bell in dao.enabled()) {
-            // The service handles this occurrence and any attempt to schedule its successor.
-            if (BellDelivery(bell.id, bell.revision) in queuedDeliveries) continue
+        val trigger = checkNotNull(bell.triggerAtMillis)
+        val withinDeliveryWindow =
+            trigger <= currentTime && currentTime - trigger < DELIVERY_WINDOW_MILLIS
+        if (withinDeliveryWindow && bell.matchesLocalSchedule(trigger, currentNow.zone)) {
+            return
+        }
 
-            val trigger = checkNotNull(bell.triggerAtMillis)
-            val withinDeliveryWindow =
-                trigger <= currentTime && currentTime - trigger < DELIVERY_WINDOW_MILLIS
-            if (withinDeliveryWindow && bell.matchesLocalSchedule(trigger, currentNow.zone)) {
-                continue
-            }
+        // Retire one-time bells whose stored trigger instant has already elapsed; still-future
+        // one-time bells (trigger > currentTime) are recalculated to the next local occurrence.
+        if (bell.daysMask == 0 && trigger <= currentTime) {
+            disable(bell)
+            return
+        }
 
-            if (bell.daysMask == 0 && trigger <= currentTime) {
-                disable(bell)
-                continue
-            }
-
-            val recalculated = bell.toItem().nextTrigger(currentNow).toInstant().toEpochMilli()
-            if (!alarms.canSchedule()) {
-                // Leave permission recovery to the UI, but cancel stale alarms and update the target.
-                if (recalculated != trigger) {
-                    dao.update(
-                        bell.copy(
-                            triggerAtMillis = recalculated,
-                            revision = bell.revision + 1,
-                            scheduleFailed = false
-                        )
+        val recalculated = bell.toItem().nextTrigger(currentNow).toInstant().toEpochMilli()
+        if (!alarms.canSchedule()) {
+            // Leave permission recovery to the UI, but cancel stale alarms and update the target.
+            if (recalculated != trigger) {
+                dao.update(
+                    bell.copy(
+                        triggerAtMillis = recalculated,
+                        revision = bell.revision + 1,
+                        scheduleFailed = false
                     )
-                }
-                alarms.cancel(bell.id, bell.revision)
-                continue
+                )
             }
+            alarms.cancel(bell.id, bell.revision)
+            return
+        }
 
-            if (recalculated == trigger) {
-                rearm(bell, trigger)
-            } else {
-                register(bell, currentNow)
-            }
+        if (recalculated == trigger) {
+            rearm(bell, trigger)
+        } else {
+            register(bell, currentNow)
         }
     }
 
