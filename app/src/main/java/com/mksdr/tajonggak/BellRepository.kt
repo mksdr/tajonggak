@@ -148,22 +148,22 @@ internal class BellRepository(
 
     // Recalculate active alarms from wall-clock rules when system time or time zone changes.
     // Acquire the mutation lock per bell so durable background jobs can stop and resume cleanly.
-    suspend fun recalculateForTimeChange(zone: ZoneId? = null) {
+    suspend fun recalculateForTimeChange() {
         val bellIds = changes.withLock { withContext(Dispatchers.IO) { dao.enabled().map { it.id } } }
         for (id in bellIds) {
             currentCoroutineContext().ensureActive()
             change {
                 val bell = dao.find(id)?.takeIf { it.isEnabled } ?: return@change
-                recalculateBell(bell, zone)
+                recalculateBell(bell)
             }
         }
     }
 
-    private suspend fun recalculateBell(bell: BellEntity, zone: ZoneId?) {
+    private suspend fun recalculateBell(bell: BellEntity) {
         // The service handles this occurrence and any attempt to schedule its successor.
         if (BellDelivery(bell.id, bell.revision) in queuedDeliveries) return
 
-        val currentNow = now().let { if (zone != null) it.withZoneSameInstant(zone) else it }
+        val currentNow = now()
         val currentTime = currentNow.toInstant().toEpochMilli()
         val trigger = checkNotNull(bell.triggerAtMillis)
         val withinDeliveryWindow =

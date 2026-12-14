@@ -490,7 +490,7 @@ class BellRepositoryUnitTest {
     }
 
     @Test
-    fun recalculateForTimezoneChangeHandlesWestwardEastwardAndExplicitZoneOverride() = runBlocking {
+    fun recalculateForTimezoneChangeHandlesWestwardAndEastwardShifts() = runBlocking {
         // Westward: Asia/Seoul (+09:00) -> UTC (+00:00) at 2026-12-13T22:50:00Z.
         now = ZonedDateTime.parse("2026-12-14T07:50:00+09:00[Asia/Seoul]")
         val once = repository.add("1회", 8, 0, emptySet())
@@ -498,8 +498,8 @@ class BellRepositoryUnitTest {
         val onceInitialRev = checkNotNull(dao.find(once.id)).revision
         val mondayInitialRev = checkNotNull(dao.find(monday.id)).revision
 
-        // Explicit zone override simulates ACTION_TIMEZONE_CHANGED before process default zone refreshes.
-        repository.recalculateForTimeChange(ZoneId.of("UTC"))
+        now = now.withZoneSameInstant(ZoneId.of("UTC"))
+        repository.recalculateForTimeChange()
 
         val expectedUtc = ZonedDateTime.parse("2026-12-14T08:00:00Z[UTC]").toInstant().toEpochMilli()
         val onceInUtc = checkNotNull(dao.find(once.id))
@@ -519,8 +519,8 @@ class BellRepositoryUnitTest {
         // Eastward: UTC (+00:00) -> Asia/Seoul (+09:00) at 2026-12-14T07:00:00Z (= 16:00 KST).
         // The stored one-time trigger (08:00Z) is still 1 hour in the future (> 07:00Z), so it
         // has not elapsed and recalculates to the next local 08:00 in Asia/Seoul (tomorrow).
-        now = ZonedDateTime.parse("2026-12-14T07:00:00Z[UTC]")
-        repository.recalculateForTimeChange(ZoneId.of("Asia/Seoul"))
+        now = ZonedDateTime.parse("2026-12-14T07:00:00Z[UTC]").withZoneSameInstant(ZoneId.of("Asia/Seoul"))
+        repository.recalculateForTimeChange()
 
         val expectedTomorrowKst = ZonedDateTime.parse("2026-12-15T08:00:00+09:00[Asia/Seoul]")
             .toInstant().toEpochMilli()
