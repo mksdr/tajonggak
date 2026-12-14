@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -733,19 +734,23 @@ class BellRepositoryUnitTest {
         alarms.onSchedule = { id, _ ->
             if (id == first.id && !firstRescheduled.isCompleted) {
                 firstRescheduled.complete(Unit)
-                runBlocking { allowContinue.await() }
+                runBlocking { withTimeout(10_000) { allowContinue.await() } }
             }
         }
 
         val job = launch {
             repository.recalculateForTimeChange()
         }
-        firstRescheduled.await()
-        // Simulate JobService.onStopJob cancelling after the first bell enters its atomic change.
-        job.cancel(CancellationException("Job stopped by system"))
-        allowContinue.complete(Unit)
-        job.join()
-        alarms.onSchedule = null
+        try {
+            withTimeout(10_000) { firstRescheduled.await() }
+            // Simulate JobService.onStopJob cancelling after the first bell enters its atomic change.
+            job.cancel(CancellationException("Job stopped by system"))
+            allowContinue.complete(Unit)
+            withTimeout(10_000) { job.join() }
+        } finally {
+            allowContinue.complete(Unit)
+            alarms.onSchedule = null
+        }
 
         val utcEight = ZonedDateTime.parse("2026-12-14T08:00:00Z[UTC]").toInstant().toEpochMilli()
         val utcNine = ZonedDateTime.parse("2026-12-14T09:00:00Z[UTC]").toInstant().toEpochMilli()

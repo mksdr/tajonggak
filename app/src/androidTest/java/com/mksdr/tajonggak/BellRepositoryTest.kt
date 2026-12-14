@@ -725,7 +725,7 @@ class BellRepositoryTest {
         val finishCalls = CopyOnWriteArrayList<Boolean>()
         suspend fun runDispatchedJob() {
             assertTrue(jobService.startRecalculation(repository) { finishCalls += it })
-            jobService.awaitWork()
+            withTimeout(10_000) { jobService.awaitWork() }
         }
         try {
             val oncePassed = repository.add("지나갈 1회", 8, 0, emptySet())
@@ -821,6 +821,7 @@ class BellRepositoryTest {
     fun timeChangeJobServiceLifecycleHandlesStopResumeAndFailureRetry() = runBlocking {
         val jobService = BellTimeChangeJobService()
         val finishCalls = CopyOnWriteArrayList<Boolean>()
+        val releaseFirst = CompletableDeferred<Unit>()
         try {
             val first = repository.add("첫째", 8, 0, setOf(DayOfWeek.MONDAY))
             val second = repository.add("둘째", 9, 0, setOf(DayOfWeek.MONDAY))
@@ -828,20 +829,19 @@ class BellRepositoryTest {
 
             now = now.withZoneSameInstant(ZoneId.of("UTC"))
             val enteredFirst = CompletableDeferred<Unit>()
-            val releaseFirst = CompletableDeferred<Unit>()
             alarms.onSchedule = { id, _ ->
                 if (id == first.id && !enteredFirst.isCompleted) {
                     enteredFirst.complete(Unit)
-                    runBlocking { releaseFirst.await() }
+                    runBlocking { withTimeout(10_000) { releaseFirst.await() } }
                 }
             }
 
             // Simulate JobService stop mid-run: finish is not invoked and stop requests reschedule.
             assertTrue(jobService.startRecalculation(repository) { finishCalls += it })
-            enteredFirst.await()
+            withTimeout(10_000) { enteredFirst.await() }
             assertTrue(jobService.stopRecalculation())
             releaseFirst.complete(Unit)
-            jobService.awaitWork()
+            withTimeout(10_000) { jobService.awaitWork() }
             alarms.onSchedule = null
 
             assertTrue(finishCalls.isEmpty())
@@ -854,12 +854,12 @@ class BellRepositoryTest {
             // Simulate an unexpected error during a run: finish requests reschedule (true).
             alarms.interruptRegistration = true
             assertTrue(jobService.startRecalculation(repository) { finishCalls += it })
-            jobService.awaitWork()
+            withTimeout(10_000) { jobService.awaitWork() }
             assertEquals(listOf(true), finishCalls.toList())
 
             // Rescheduled retry completes all bells and finishes with wantsReschedule = false.
             assertTrue(jobService.startRecalculation(repository) { finishCalls += it })
-            jobService.awaitWork()
+            withTimeout(10_000) { jobService.awaitWork() }
             reopen()
 
             assertEquals(listOf(true, false), finishCalls.toList())
@@ -869,6 +869,7 @@ class BellRepositoryTest {
             assertEquals(utcEight, firstFinal.triggerAtMillis)
             assertEquals(utcNine, secondFinal.triggerAtMillis)
         } finally {
+            releaseFirst.complete(Unit)
             alarms.onSchedule = null
             jobService.onDestroy()
         }
@@ -891,7 +892,7 @@ class BellRepositoryTest {
             })
             assertTrue(dispatched)
             assertTrue(jobService.startRecalculation(repository) { finishCalls += it })
-            jobService.awaitWork()
+            withTimeout(10_000) { jobService.awaitWork() }
             reopen()
 
             val edtMorning = ZonedDateTime.parse("2026-03-08T08:00:00-04:00[America/New_York]")
