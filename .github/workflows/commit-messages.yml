@@ -33,10 +33,14 @@ jobs:
               r"(?:feat|fix|docs|test|refactor|perf|style|build|ci|chore|revert)"
               r"(?:\([^()\s]+\))?!?: \S.*"
           )
-          # Git's default merge subjects can combine multiple sources.
-          source = r"(?:remote-tracking branch|branch|tag|commit) '[^'\r\n]+'"
+          # Git leaves apostrophes inside ref names unescaped.
+          quoted_name = r"'[^ \x00-\x1f\x7f]+'"
+          source = rf"(?:remote-tracking branch|branch|tag|commit) {quoted_name}"
           # Octopus merges can group names as “branches 'a' and 'b'”.
-          group = r"(?:remote-tracking branches|branches|tags|commits) '[^'\r\n]+'(?:, '[^'\r\n]+')*(?: and '[^'\r\n]+')"
+          group = (
+              rf"(?:remote-tracking branches|branches|tags|commits) "
+              rf"{quoted_name}(?:, {quoted_name})* and {quoted_name}"
+          )
           item = rf"(?:{source}|{group})"
           sources = rf"{item}(?:(?:, | and |; ){item})*"
           auto_merge = re.compile(
