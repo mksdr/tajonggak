@@ -36,4 +36,41 @@ class BellTimeTest {
         assertEquals(monday.plusDays(4), repeat.nextTrigger(monday.plusHours(1)))
         assertEquals(monday.plusWeeks(1), repeat.nextTrigger(monday.plusDays(5)))
     }
+
+    @Test
+    fun dstSpringForwardUsesNewOffsetAndAdjustsGapTime() {
+        val beforeDst = ZonedDateTime.parse("2026-03-07T09:00:00-05:00[America/New_York]")
+        val morning = BellItem(2, "아침", 8, 0, DayOfWeek.values().toSet(), true)
+        assertEquals(
+            ZonedDateTime.parse("2026-03-08T08:00:00-04:00[America/New_York]"),
+            morning.nextTrigger(beforeDst)
+        )
+
+        val beforeGap = ZonedDateTime.parse("2026-03-08T01:30:00-05:00[America/New_York]")
+        val gapBell = BellItem(3, "새벽", 2, 30, emptySet(), true)
+        assertEquals(
+            ZonedDateTime.parse("2026-03-08T03:30:00-04:00[America/New_York]"),
+            gapBell.nextTrigger(beforeGap)
+        )
+    }
+
+    @Test
+    fun dstFallBackUsesEarlierOffsetOnceWithoutRepeatingSameDay() {
+        val beforeFallback = ZonedDateTime.parse("2026-10-31T09:00:00-04:00[America/New_York]")
+        val morning = BellItem(4, "아침", 8, 0, DayOfWeek.values().toSet(), true)
+        assertEquals(
+            ZonedDateTime.parse("2026-11-01T08:00:00-05:00[America/New_York]"),
+            morning.nextTrigger(beforeFallback)
+        )
+
+        val overlapBell = BellItem(5, "심야", 1, 30, DayOfWeek.values().toSet(), true)
+        val beforeOverlap = ZonedDateTime.parse("2026-11-01T00:30:00-04:00[America/New_York]")
+        val firstOccurrence = ZonedDateTime.parse("2026-11-01T01:30:00-04:00[America/New_York]")
+        val repeatedHour = ZonedDateTime.parse("2026-11-01T01:15:00-05:00[America/New_York]")
+        val nextDay = ZonedDateTime.parse("2026-11-02T01:30:00-05:00[America/New_York]")
+
+        assertEquals(firstOccurrence, overlapBell.nextTrigger(beforeOverlap))
+        assertEquals(nextDay, overlapBell.nextTrigger(firstOccurrence))
+        assertEquals(nextDay, overlapBell.nextTrigger(repeatedHour))
+    }
 }

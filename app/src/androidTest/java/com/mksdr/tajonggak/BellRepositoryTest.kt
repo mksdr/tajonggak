@@ -3,11 +3,13 @@ package com.mksdr.tajonggak
 import android.content.ComponentName
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.PackageManager
 import androidx.core.net.toUri
 import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.time.DayOfWeek
+import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.util.UUID
 import kotlinx.coroutines.async
@@ -703,6 +705,122 @@ class BellRepositoryTest {
             assertEquals(initial, db.bells().find(id))
             assertTrue(repository.consume(id, initial.revision, receivedAtMillis))
             assertFalse(repository.consume(id, initial.revision, receivedAtMillis))
+        }
+    }
+
+    @Test
+    fun timeChangeReceiverRecalculatesSchedulesForManualTimeAndTimezoneChangesWithoutDuplicates() = runBlocking {
+        val receiver = BellTimeChangeReceiver()
+        val oncePassed = repository.add("지나갈 1회", 8, 0, emptySet())
+        val weekly = repository.add("매주 월요일", 8, 0, setOf(DayOfWeek.MONDAY))
+        val dailySeven = repository.add("매일 7시", 7, 0, DayOfWeek.values().toSet())
+
+        val onceInitial = checkNotNull(db.bells().find(oncePassed.id))
+        val weeklyInitial = checkNotNull(db.bells().find(weekly.id))
+        val dailyInitial = checkNotNull(db.bells().find(dailySeven.id))
+
+        // Unrelated action is ignored.
+        now = ZonedDateTime.parse("2026-12-14T06:30:00+09:00[Asia/Seoul]")
+        receiver.handle(Intent(Intent.ACTION_BOOT_COMPLETED), repository)
+        assertEquals(dailyInitial.triggerAtMillis, checkNotNull(db.bells().find(dailySeven.id)).triggerAtMillis)
+
+        // Manual backward time change pulls daily 07:00 earlier to today 07:00.
+        receiver.handle(Intent(Intent.ACTION_TIME_CHANGED), repository)
+        reopen()
+
+        val todaySeven = ZonedDateTime.parse("2026-12-14T07:00:00+09:00[Asia/Seoul]")
+            .toInstant().toEpochMilli()
+        val dailyAfterBack = checkNotNull(db.bells().find(dailySeven.id))
+        assertEquals(todaySeven, dailyAfterBack.triggerAtMillis)
+        assertTrue(dailyAfterBack.revision > dailyInitial.revision)
+
+        // Timezone change via ACTION_TIMEZONE_CHANGED extra recalculates active bells to UTC.
+        val tzIntent = Intent(Intent.ACTION_TIMEZONE_CHANGED).putExtra(EXTRA_TIMEZONE, "UTC")
+        receiver.handle(tzIntent, repository)
+        // Duplicate timezone + time broadcasts must not create duplicate alarms or churn revisions.
+        now = now.withZoneSameInstant(ZoneId.of("UTC"))
+        receiver.handle(tzIntent, repository)
+        receiver.handle(Intent(Intent.ACTION_TIME_CHANGED), repository)
+        reopen()
+
+        val utcSeven = ZonedDateTime.parse("2026-12-14T07:00:00Z[UTC]").toInstant().toEpochMilli()
+        val utcEight = ZonedDateTime.parse("2026-12-14T08:00:00Z[UTC]").toInstant().toEpochMilli()
+        val onceInUtc = checkNotNull(db.bells().find(oncePassed.id))
+        val weeklyInUtc = checkNotNull(db.bells().find(weekly.id))
+        val dailyInUtc = checkNotNull(db.bells().find(dailySeven.id))
+
+        assertEquals(utcEight, onceInUtc.triggerAtMillis)
+        assertEquals(utcEight, weeklyInUtc.triggerAtMillis)
+        assertEquals(utcSeven, dailyInUtc.triggerAtMillis)
+        assertEquals(onceInitial.revision + 1, onceInUtc.revision)
+        assertEquals(weeklyInitial.revision + 1, weeklyInUtc.revision)
+        assertEquals(dailyAfterBack.revision + 1, dailyInUtc.revision)
+        assertEquals(
+            mapOf(
+                (oncePassed.id to onceInUtc.revision) to utcEight,
+                (weekly.id to weeklyInUtc.revision) to utcEight,
+                (dailySeven.id to dailyInUtc.revision) to utcSeven
+            ),
+            alarms.active
+        )
+
+        // Manual forward time change past 08:00 UTC retires the one-time bell and advances repeating ones.
+        now = ZonedDateTime.parse("2026-12-14T08:05:00Z[UTC]")
+        receiver.handle(Intent(Intent.ACTION_TIME_CHANGED), repository)
+        reopen()
+
+        val retiredOnce = checkNotNull(db.bells().find(oncePassed.id))
+        val nextWeekly = checkNotNull(db.bells().find(weekly.id))
+        val nextDaily = checkNotNull(db.bells().find(dailySeven.id))
+        val nextMondayEightUtc = ZonedDateTime.parse("2026-12-21T08:00:00Z[UTC]").toInstant().toEpochMilli()
+        val tomorrowSevenUtc = ZonedDateTime.parse("2026-12-15T07:00:00Z[UTC]").toInstant().toEpochMilli()
+
+        assertFalse(retiredOnce.isEnabled)
+        assertFalse(retiredOnce.scheduleFailed)
+        assertNull(retiredOnce.triggerAtMillis)
+        assertEquals(nextMondayEightUtc, nextWeekly.triggerAtMillis)
+        assertEquals(tomorrowSevenUtc, nextDaily.triggerAtMillis)
+        assertEquals(
+            mapOf(
+                (weekly.id to nextWeekly.revision) to nextMondayEightUtc,
+                (dailySeven.id to nextDaily.revision) to tomorrowSevenUtc
+            ),
+            alarms.active
+        )
+    }
+
+    @Test
+    fun timeChangeReceiverHandlesDstTransitionAndPersistsRecalculatedTrigger() = runBlocking {
+        val receiver = BellTimeChangeReceiver()
+        now = ZonedDateTime.parse("2026-03-07T22:00:00-05:00[America/Jamaica]")
+        val morning = repository.add("아침", 8, 0, DayOfWeek.values().toSet())
+
+        val dstZoneIntent = Intent(Intent.ACTION_TIMEZONE_CHANGED)
+            .putExtra(EXTRA_TIMEZONE, "America/New_York")
+        receiver.handle(dstZoneIntent, repository)
+        reopen()
+
+        val edtMorning = ZonedDateTime.parse("2026-03-08T08:00:00-04:00[America/New_York]")
+            .toInstant().toEpochMilli()
+        val saved = checkNotNull(db.bells().find(morning.id))
+        assertTrue(saved.isEnabled)
+        assertEquals(edtMorning, saved.triggerAtMillis)
+        assertEquals(mapOf((morning.id to saved.revision) to edtMorning), alarms.active)
+    }
+
+    @Test
+    fun manifestRegistersTimeChangeReceiverForTimeSetAndTimezoneChanged() {
+        val pm = context.packageManager
+        val expectedComponent = ComponentName(context, BellTimeChangeReceiver::class.java)
+        val info = pm.getReceiverInfo(expectedComponent, 0)
+        assertFalse(info.exported)
+
+        for (action in listOf(Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED)) {
+            val matches = pm.queryBroadcastReceivers(Intent(action).setPackage(context.packageName), 0)
+            assertTrue(
+                "Expected BellTimeChangeReceiver for $action",
+                matches.any { it.activityInfo.name == BellTimeChangeReceiver::class.java.name }
+            )
         }
     }
 
