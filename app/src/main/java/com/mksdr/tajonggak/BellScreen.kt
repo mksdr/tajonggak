@@ -24,7 +24,14 @@ import java.util.Locale
 private val DayOfWeek.label: String
     get() = getDisplayName(TextStyle.SHORT, Locale.KOREAN)
 
-private val BellItemSaver = listSaver<BellItem?, Any>(
+internal fun restoreScheduleFailureReason(raw: Any?): ScheduleFailureReason = when (raw) {
+    is Int -> ScheduleFailureReason.fromStorageCode(raw)
+    // Preserve backward compatibility with saved editor state from v1 (scheduleFailed: Boolean).
+    is Boolean -> if (raw) ScheduleFailureReason.SCHEDULER_ERROR else ScheduleFailureReason.NONE
+    else -> ScheduleFailureReason.SCHEDULER_ERROR
+}
+
+internal val BellItemSaver = listSaver<BellItem?, Any>(
     save = { bell ->
         if (bell == null) emptyList()
         else listOf(
@@ -46,7 +53,7 @@ private val BellItemSaver = listSaver<BellItem?, Any>(
             minute = saved[3] as Int,
             selectedDays = (saved[4] as Int).toDays(),
             isEnabled = saved[5] as Boolean,
-            failureReason = ScheduleFailureReason.fromStorageCode(saved[6] as Int)
+            failureReason = restoreScheduleFailureReason(saved.getOrNull(6))
         )
     }
 )

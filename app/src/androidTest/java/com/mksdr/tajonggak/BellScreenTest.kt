@@ -296,4 +296,55 @@ class BellScreenTest {
                 hasAnyAncestor(isDialog())
         ).assertIsDisplayed()
     }
+
+    @Test
+    fun bellItemSaverRestoresLegacyBooleanAndCurrentIntFailureReasons() {
+        val legacyFailed = BellItemSaver.restore(
+            listOf(10L, "구버전 실패", 7, 30, setOf(DayOfWeek.MONDAY).toDaysMask(), false, true)
+        )
+        assertEquals(
+            BellItem(
+                id = 10L,
+                name = "구버전 실패",
+                hour = 7,
+                minute = 30,
+                selectedDays = setOf(DayOfWeek.MONDAY),
+                isEnabled = false,
+                failureReason = ScheduleFailureReason.SCHEDULER_ERROR
+            ),
+            legacyFailed
+        )
+
+        val legacyNormal = BellItemSaver.restore(
+            listOf(11L, "구버전 꺼짐", 8, 15, 0, false, false)
+        )
+        assertEquals(
+            BellItem(
+                id = 11L,
+                name = "구버전 꺼짐",
+                hour = 8,
+                minute = 15,
+                selectedDays = emptySet(),
+                isEnabled = false,
+                failureReason = ScheduleFailureReason.NONE
+            ),
+            legacyNormal
+        )
+
+        val currentPermissionBlocked = BellItemSaver.restore(
+            listOf(12L, "권한 대기", 9, 0, 0, false, ScheduleFailureReason.PERMISSION_DENIED.storageCode)
+        )
+        assertEquals(
+            BellItem(
+                id = 12L,
+                name = "권한 대기",
+                hour = 9,
+                minute = 0,
+                selectedDays = emptySet(),
+                isEnabled = false,
+                failureReason = ScheduleFailureReason.PERMISSION_DENIED
+            ),
+            currentPermissionBlocked
+        )
+    }
 }

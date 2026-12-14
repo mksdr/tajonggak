@@ -53,6 +53,7 @@
 │       │       ├── ExactAlarmAccess.kt      # Android 버전별 정확한 알람 권한 정책 및 설정 인텐트 생성
 │       │       ├── BellReceiver.kt          # 알람 수신 및 재생 서비스 인계
 │       │       ├── BellBootReceiver.kt      # 재부팅(BOOT_COMPLETED) 후 알람 복구
+│       │       ├── BellReconcileJobService.kt # 백그라운드 예약 복구·재계산 공통 JobService
 │       │       ├── BellTimeChangeReceiver.kt # 시각·시간대 변경 브로드캐스트 수신
 │       │       ├── BellTimeChangeJobService.kt # 시각·시간대 변경 시 활성 예약 재계산 JobService
 │       │       ├── BellExactAlarmPermissionReceiver.kt # 정확한 알람 권한 변경 브로드캐스트 수신

@@ -28,7 +28,7 @@ internal fun exactAlarmPermissionModel(
     else -> ExactAlarmPermissionModel.USE_EXACT_ALARM
 }
 
-internal fun canScheduleExactAlarms(
+internal inline fun canScheduleExactAlarms(
     sdkInt: Int = Build.VERSION.SDK_INT,
     systemCanSchedule: () -> Boolean
 ): Boolean = sdkInt < Build.VERSION_CODES.S || systemCanSchedule()

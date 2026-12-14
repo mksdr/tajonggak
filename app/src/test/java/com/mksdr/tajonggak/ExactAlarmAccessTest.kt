@@ -110,4 +110,15 @@ class ExactAlarmAccessTest {
         assertEquals(ScheduleFailureReason.SCHEDULER_ERROR, ScheduleFailureReason.fromStorageCode(-1))
         assertEquals(ScheduleFailureReason.SCHEDULER_ERROR, ScheduleFailureReason.fromStorageCode(99))
     }
+
+    @Test
+    fun restoreScheduleFailureReasonSupportsIntAndLegacyBooleanValues() {
+        assertEquals(ScheduleFailureReason.NONE, restoreScheduleFailureReason(0))
+        assertEquals(ScheduleFailureReason.PERMISSION_DENIED, restoreScheduleFailureReason(1))
+        assertEquals(ScheduleFailureReason.SCHEDULER_ERROR, restoreScheduleFailureReason(2))
+        assertEquals(ScheduleFailureReason.SCHEDULER_ERROR, restoreScheduleFailureReason(99))
+        assertEquals(ScheduleFailureReason.NONE, restoreScheduleFailureReason(false))
+        assertEquals(ScheduleFailureReason.SCHEDULER_ERROR, restoreScheduleFailureReason(true))
+        assertEquals(ScheduleFailureReason.SCHEDULER_ERROR, restoreScheduleFailureReason(null))
+    }
 }

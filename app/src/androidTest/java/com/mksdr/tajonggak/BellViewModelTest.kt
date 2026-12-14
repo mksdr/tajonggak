@@ -7,6 +7,7 @@ import androidx.room.Room
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.time.DayOfWeek
+import java.time.ZonedDateTime
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
@@ -44,13 +45,14 @@ class BellViewModelTest {
 
     private fun withViewModel(
         alarms: AlarmScheduler = denied,
+        now: () -> ZonedDateTime = { ZonedDateTime.now() },
         prepare: suspend (BellRepository) -> Unit = {},
         test: suspend BellViewModel.() -> Unit
     ) = runBlocking {
         try {
             withTimeout(15_000) {
                 withContext(Dispatchers.Main) {
-                    val repository = BellRepository(db.bells(), alarms)
+                    val repository = BellRepository(db.bells(), alarms, now)
                     prepare(repository)
                     val model = BellViewModel(app, SavedStateHandle(), repository)
                     try {
@@ -478,6 +480,7 @@ class BellViewModelTest {
     @Test
     fun onSettingsResultAfterBackgroundBroadcastAndConsumeDoesNotReenableRetiredOneTimeBell() {
         var access = false
+        var currentNow = ZonedDateTime.parse("2026-12-14T07:59:00+09:00[Asia/Seoul]")
         val active = mutableMapOf<Pair<Long, Long>, Long>()
         val alarms = object : AlarmScheduler {
             override fun canSchedule() = access
@@ -493,7 +496,7 @@ class BellViewModelTest {
         }
         var repo: BellRepository? = null
 
-        withViewModel(alarms, prepare = { repository ->
+        withViewModel(alarms, now = { currentNow }, prepare = { repository ->
             repo = repository
         }) {
             finishActions()
@@ -508,13 +511,27 @@ class BellViewModelTest {
             assertTrue(r.reconcile(rearmInDeliveryWindow = true).blockedIds.isEmpty())
             val armed = checkNotNull(db.bells().find(id))
             assertTrue(armed.isEnabled)
-            r.setEnabled(id, false)
+            assertEquals(
+                ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]").toInstant().toEpochMilli(),
+                armed.triggerAtMillis
+            )
+
+            currentNow = currentNow.plusMinutes(1)
+            active.remove(id to armed.revision)
+            assertTrue(r.consume(id, armed.revision))
+            val retired = checkNotNull(db.bells().find(id))
+            assertFalse(retired.isEnabled)
+            assertEquals(ScheduleFailureReason.NONE, retired.failureReason)
+            assertNull(retired.triggerAtMillis)
+            assertTrue(active.isEmpty())
 
             onSettingsResult()
             finishActions()
 
             assertTrue(pendingIds.value.isEmpty())
-            assertFalse(checkNotNull(db.bells().find(id)).isEnabled)
+            val afterReturn = checkNotNull(db.bells().find(id))
+            assertFalse(afterReturn.isEnabled)
+            assertEquals(ScheduleFailureReason.NONE, afterReturn.failureReason)
             assertTrue(active.isEmpty())
         }
     }

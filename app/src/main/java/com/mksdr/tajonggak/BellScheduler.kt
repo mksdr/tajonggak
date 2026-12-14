@@ -1,5 +1,6 @@
 package com.mksdr.tajonggak
 
+import android.annotation.SuppressLint
 import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
@@ -30,12 +31,16 @@ internal interface AlarmScheduler {
     fun cancel(id: Long, revision: Long)
 }
 
-internal class BellScheduler(private val context: Context) : AlarmScheduler {
+internal class BellScheduler(
+    private val context: Context,
+    private val sdkInt: Int = Build.VERSION.SDK_INT
+) : AlarmScheduler {
     private val alarms = context.getSystemService(AlarmManager::class.java)!!
 
+    // canScheduleExactAlarms() only invokes the lambda when sdkInt >= Build.VERSION_CODES.S.
+    @SuppressLint("NewApi")
     override fun canSchedule(): Boolean =
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) true
-        else alarms.canScheduleExactAlarms()
+        canScheduleExactAlarms(sdkInt) { alarms.canScheduleExactAlarms() }
 
     // A distinct identity prevents an already dispatched intent from adopting a new revision.
     private fun operation(id: Long, revision: Long, flags: Int): PendingIntent? {
