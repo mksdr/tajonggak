@@ -33,6 +33,7 @@ class MainActivity : ComponentActivity() {
                     bells = bells,
                     needsAccess = pendingIds.isNotEmpty(),
                     onAdd = viewModel::add,
+                    onUpdate = viewModel::update,
                     onToggle = viewModel::setEnabled,
                     onDelete = viewModel::delete,
                     onSettings = ::openAlarmSettings,

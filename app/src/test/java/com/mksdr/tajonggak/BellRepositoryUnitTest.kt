@@ -191,6 +191,114 @@ class BellRepositoryUnitTest {
         }
     }
 
+    @Test
+    fun updateEnabledBellReschedulesAndInvalidatesPreviousRevision() = runBlocking {
+        val bell = repository.add("아침", 8, 0, setOf(DayOfWeek.MONDAY))
+        val initial = checkNotNull(dao.find(bell.id))
+        val updatedDays = setOf(DayOfWeek.TUESDAY, DayOfWeek.THURSDAY)
+
+        val result = checkNotNull(repository.update(bell.id, "  점심  ", 12, 30, updatedDays))
+
+        val expectedItem = BellItem(bell.id, "점심", 12, 30, updatedDays, isEnabled = true, scheduleFailed = false)
+        assertEquals(BellUpdate(expectedItem, rescheduled = true), result)
+
+        val saved = checkNotNull(dao.find(bell.id))
+        assertEquals("점심", saved.name)
+        assertEquals(12, saved.hour)
+        assertEquals(30, saved.minute)
+        assertEquals(updatedDays.toDaysMask(), saved.daysMask)
+        assertTrue(saved.isEnabled)
+        assertFalse(saved.scheduleFailed)
+        assertTrue(saved.revision > initial.revision)
+        val expectedTrigger = expectedItem.nextTrigger(now).toInstant().toEpochMilli()
+        assertEquals(expectedTrigger, saved.triggerAtMillis)
+        assertEquals(mapOf((bell.id to saved.revision) to expectedTrigger), alarms.active)
+        assertFalse(repository.isCurrent(bell.id, initial.revision))
+        assertFalse(repository.consume(bell.id, initial.revision))
+    }
+
+    @Test
+    fun updateDisabledBellPreservesDisabledStateWithoutScheduling() = runBlocking {
+        val bell = repository.add("아침", 8, 0, setOf(DayOfWeek.MONDAY))
+        repository.setEnabled(bell.id, false)
+        val beforeEdit = checkNotNull(dao.find(bell.id))
+        alarms.permission = false
+
+        val result = checkNotNull(repository.update(bell.id, " 저녁 ", 19, 45, emptySet()))
+
+        val expectedItem = BellItem(bell.id, "저녁", 19, 45, emptySet(), isEnabled = false, scheduleFailed = false)
+        assertEquals(BellUpdate(expectedItem, rescheduled = false), result)
+
+        val saved = checkNotNull(dao.find(bell.id))
+        assertEquals("저녁", saved.name)
+        assertEquals(19, saved.hour)
+        assertEquals(45, saved.minute)
+        assertEquals(0, saved.daysMask)
+        assertFalse(saved.isEnabled)
+        assertFalse(saved.scheduleFailed)
+        assertNull(saved.triggerAtMillis)
+        assertEquals(beforeEdit.revision, saved.revision)
+        assertTrue(alarms.active.isEmpty())
+    }
+
+    @Test
+    fun updateDisabledFailedBellPreservesDisabledStateWithoutRescheduling() = runBlocking {
+        alarms.permission = false
+        val failed = repository.add("아침", 8, 0, setOf(DayOfWeek.MONDAY))
+        assertFalse(failed.isEnabled)
+        assertTrue(failed.scheduleFailed)
+
+        val result = checkNotNull(repository.update(failed.id, "수정됨", 10, 0, setOf(DayOfWeek.FRIDAY)))
+
+        val expectedItem = BellItem(
+            failed.id, "수정됨", 10, 0, setOf(DayOfWeek.FRIDAY), isEnabled = false, scheduleFailed = true
+        )
+        assertEquals(BellUpdate(expectedItem, rescheduled = false), result)
+        assertEquals(expectedItem, dao.find(failed.id)?.toItem())
+        assertTrue(alarms.active.isEmpty())
+    }
+
+    @Test
+    fun updateEnabledBellWhenPermissionRevokedInvalidatesOldAlarmAndRecoversAfterGrant() = runBlocking {
+        val bell = repository.add("아침", 8, 0, setOf(DayOfWeek.MONDAY))
+        val initial = checkNotNull(dao.find(bell.id))
+        val updatedDays = setOf(DayOfWeek.WEDNESDAY)
+        alarms.permission = false
+
+        val result = checkNotNull(repository.update(bell.id, "수정 후", 9, 15, updatedDays))
+
+        val failedItem = BellItem(bell.id, "수정 후", 9, 15, updatedDays, isEnabled = false, scheduleFailed = true)
+        assertEquals(BellUpdate(failedItem, rescheduled = true), result)
+
+        val failedRow = checkNotNull(dao.find(bell.id))
+        assertFalse(failedRow.isEnabled)
+        assertTrue(failedRow.scheduleFailed)
+        assertNull(failedRow.triggerAtMillis)
+        assertTrue(failedRow.revision > initial.revision)
+        assertTrue(alarms.active.isEmpty())
+        assertFalse(repository.isCurrent(bell.id, initial.revision))
+        assertFalse(repository.consume(bell.id, initial.revision))
+
+        alarms.permission = true
+        val recovered = checkNotNull(repository.setEnabled(bell.id, true))
+        val expectedRecovered = failedItem.copy(isEnabled = true, scheduleFailed = false)
+        assertEquals(expectedRecovered, recovered)
+
+        val recoveredRow = checkNotNull(dao.find(bell.id))
+        val expectedTrigger = expectedRecovered.nextTrigger(now).toInstant().toEpochMilli()
+        assertTrue(recoveredRow.revision > failedRow.revision)
+        assertEquals(expectedTrigger, recoveredRow.triggerAtMillis)
+        assertEquals(mapOf((bell.id to recoveredRow.revision) to expectedTrigger), alarms.active)
+        assertFalse(repository.isCurrent(bell.id, initial.revision))
+        assertFalse(repository.isCurrent(bell.id, failedRow.revision))
+    }
+
+    @Test
+    fun updateMissingBellReturnsNull() = runBlocking {
+        assertNull(repository.update(999L, "없는 종", 8, 0, emptySet()))
+        assertTrue(alarms.active.isEmpty())
+    }
+
     private class FakeBellDao : BellDao {
         private var nextId = 1L
         private val rows = LinkedHashMap<Long, BellEntity>()

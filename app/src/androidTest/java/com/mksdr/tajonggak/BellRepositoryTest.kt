@@ -361,7 +361,9 @@ class BellRepositoryTest {
         val id = repository.add("수정 전", 8, 0, emptySet()).id
         val revision = alarms.active.keys.single().second
         alarms.accept = false
-        repository.update(id, "수정 후", 9, 15, setOf(DayOfWeek.FRIDAY))
+        val result = checkNotNull(repository.update(id, "수정 후", 9, 15, setOf(DayOfWeek.FRIDAY)))
+        assertTrue(result.rescheduled)
+        assertEquals(BellItem(id, "수정 후", 9, 15, setOf(DayOfWeek.FRIDAY), false, true), result.bell)
         reopen()
         assertFalse(repository.consume(id, revision))
         assertTrue(alarms.active.isEmpty())
@@ -369,6 +371,22 @@ class BellRepositoryTest {
             BellItem(id, "수정 후", 9, 15, setOf(DayOfWeek.FRIDAY), false, true),
             repository.bells.first().single()
         )
+    }
+
+    @Test
+    fun editingDisabledBellPreservesDisabledStateAfterReopen() = runBlocking {
+        val id = repository.add("수정 전", 8, 0, setOf(DayOfWeek.MONDAY)).id
+        repository.setEnabled(id, false)
+        alarms.permission = false
+
+        val result = checkNotNull(repository.update(id, " 수정 후 ", 14, 20, setOf(DayOfWeek.WEDNESDAY)))
+
+        val expected = BellItem(id, "수정 후", 14, 20, setOf(DayOfWeek.WEDNESDAY), false, false)
+        assertEquals(BellUpdate(expected, rescheduled = false), result)
+        assertTrue(alarms.active.isEmpty())
+        reopen()
+        assertEquals(expected, repository.bells.first().single())
+        assertNull(db.bells().find(id)?.triggerAtMillis)
     }
 
     @Test
