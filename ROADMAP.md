@@ -8,7 +8,7 @@
 - [x] Room 데이터베이스(`bells.db`) 기반 종소리 영속 저장 및 리비전 기반 예약 정합성 관리
 - [x] `AlarmManager.setAlarmClock` 기반 Doze 대응 1회성 및 매주 요일 반복 알람 예약
 - [x] `mediaPlayback` 포그라운드 서비스(`BellPlaybackService`) 기반 5초 알람음 재생 및 자동 종료
-- [x] 앱 재실행·기기 재부팅(`BOOT_COMPLETED`) 후 예약 복구 및 예정 시각 경과(60초 초과) 항목 건너뛰기 처리
+- [x] 앱 재실행·기기 재부팅(`BOOT_COMPLETED`) 후 예약 복구 및 예정 시각 경과(60초 이상) 항목 건너뛰기 처리
 - [x] Android 12/12L(`SCHEDULE_EXACT_ALARM`) 권한 요청·복구 흐름 및 Android 13+(`USE_EXACT_ALARM`) 지원
 - [x] 예약 시각·저장소·스케줄러·ViewModel 단위 및 계측 테스트 구성
 - [x] 프로젝트 기본 체계 구축 (`README.md`, MPL-2.0 `LICENSE`, `ROADMAP.md`, GitHub Actions CI)
