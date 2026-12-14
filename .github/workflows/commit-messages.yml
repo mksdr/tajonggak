@@ -1,0 +1,70 @@
+name: Commit messages
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Conventional Commits
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch commit history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate each PR commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          conventional = re.compile(
+              r"(?:feat|fix|docs|test|refactor|perf|style|build|ci|chore|revert)"
+              r"(?:\([^()\s]+\))?!?: \S.*"
+          )
+          # Git leaves apostrophes inside ref names unescaped.
+          quoted_name = r"'[^ \x00-\x1f\x7f]+'"
+          source = rf"(?:remote-tracking branch|branch|tag|commit) {quoted_name}"
+          # Octopus merges can group names as “branches 'a' and 'b'”.
+          group = (
+              rf"(?:remote-tracking branches|branches|tags|commits) "
+              rf"{quoted_name}(?:, {quoted_name})* and {quoted_name}"
+          )
+          item = rf"(?:{source}|{group})"
+          sources = rf"{item}(?:(?:, | and |; ){item})*"
+          auto_merge = re.compile(
+              rf"Merge (?:{sources}(?: of \S+)?|[0-9a-f]{{7,64}})"
+              r"(?: into \S+)?"
+          )
+
+          commit_range = f"{os.environ['BASE_SHA']}..{os.environ['HEAD_SHA']}"
+          history = subprocess.check_output(
+              ["git", "log", "-z", "--format=%H%x00%P%x00%B", commit_range, "--"],
+              encoding="utf-8", errors="replace",
+          )
+          fields = iter(history.split("\0")[:-1])
+          failed = False
+          for sha, parents, message in zip(fields, fields, fields, strict=True):
+              subject = message.partition("\n")[0]
+              if conventional.fullmatch(subject):
+                  continue
+              if len(parents.split()) >= 2 and auto_merge.fullmatch(subject):
+                  continue
+              print(f"{sha}: invalid commit subject {subject!r}")
+              failed = True
+
+          if failed:
+              print("Use type(scope)!: description. Scope and ! are optional.")
+              sys.exit(1)
+          PY

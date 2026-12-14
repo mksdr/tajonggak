@@ -31,7 +31,8 @@
 .
 ├── .github/
 │   └── workflows/
-│       └── ci.yml                       # GitHub Actions CI 워크플로
+│       ├── ci.yml                       # Android 빌드·테스트·Lint
+│       └── commit-messages.yml          # PR 커밋 메시지 검사
 ├── app/
 │   ├── build.gradle.kts                 # 앱 모듈 Gradle·Room·KSP 설정
 │   ├── schemas/                         # Room 데이터베이스 스키마 스냅샷
@@ -106,6 +107,16 @@ Windows PowerShell 환경에서는 `./gradlew` 대신 `.\gradlew.bat`를 사용�
 1. 단위 테스트 (`testDebugUnitTest`)
 2. Android Lint (`lintDebug`)
 3. Debug / Release 빌드 (`assembleDebug`, `assembleRelease`)
+
+### 커밋 메시지
+
+[`.github/workflows/commit-messages.yml`](.github/workflows/commit-messages.yml)은 PR을 열거나 다시 열 때, 그리고 PR 브랜치에 새 커밋을 푸시할 때 `pull_request` 이벤트로 실행됩니다.
+
+커밋 제목은 `type(scope)!: 설명` 형식으로 작성합니다. 범위 `(scope)`와 호환성이 깨지는 변경을 표시하는 `!`는 선택 사항입니다. 예를 들어 `fix(auth): 로그인 오류 수정`은 유효합니다.
+
+허용 유형은 `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `style`, `build`, `ci`, `chore`, `revert`입니다.
+
+GitHub Actions의 **Conventional Commits** 검사는 PR에 포함된 커밋을 모두 검사합니다. 실패하면 로그에 표시된 커밋의 메시지를 수정하고 다시 푸시합니다. 부모가 둘 이상이고 제목이 Git의 기본 병합 메시지 형식과 일치하는 커밋은 예외입니다.
 
 ## 로드맵
 
