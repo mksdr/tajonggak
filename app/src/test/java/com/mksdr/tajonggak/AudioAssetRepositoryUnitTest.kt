@@ -17,8 +17,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -28,6 +26,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -66,6 +65,28 @@ class AudioAssetRepositoryUnitTest {
     @After
     fun tearDown() {
         tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun failedTransactionRestoresExactBellSnapshot() = runBlocking {
+        val original = BellEntity(name = "첫 종소리", hour = 8, minute = 0, daysMask = 0)
+        val first = original.copy(id = bellDao.insert(original))
+        val secondBell = original.copy(name = "둘째 종소리")
+        val second = secondBell.copy(id = bellDao.insert(secondBell))
+        val failure = IOException("transaction failed")
+
+        val thrown = runCatching {
+            transactionRunner.runInTransaction<Unit> {
+                bellDao.update(first.copy(name = "변경된 종소리"))
+                bellDao.delete(second.id)
+                bellDao.insert(original.copy(name = "롤백될 종소리"))
+                throw failure
+            }
+        }.exceptionOrNull()
+
+        assertSame(failure, thrown)
+        assertEquals(listOf(first, second), bellDao.observeAll().first())
+        assertEquals(second.id + 1, bellDao.insert(original.copy(name = "새 종소리")))
     }
 
     @Test
@@ -745,112 +766,6 @@ class AudioAssetRepositoryUnitTest {
                 updateRejected = true
             }
             assertTrue("Expected update() to reject volume=$invalidVolume", updateRejected)
-        }
-    }
-
-    private class FakeAudioMetadataProbe : AudioMetadataProbe {
-        @Volatile var result: AudioProbeResult = AudioProbeResult.Valid(5_000L, "audio/mpeg")
-        @Volatile var onProbe: (suspend (File) -> Unit)? = null
-
-        override suspend fun probe(file: File): AudioProbeResult {
-            onProbe?.invoke(file)
-            return result
-        }
-    }
-
-    private class InMemoryAudioAssetDao : AudioAssetDao {
-        private var nextId = 1L
-        private val rows = LinkedHashMap<Long, AudioAssetEntity>()
-        private val stream = MutableStateFlow<List<AudioAssetEntity>>(emptyList())
-
-        @Volatile var failOnInsert: (() -> Throwable)? = null
-        @Volatile var failOnDelete: (() -> Throwable)? = null
-        @Volatile var onInsertBeforeStore: (suspend (AudioAssetEntity) -> Unit)? = null
-        @Volatile var onInsertAfterStore: (suspend (AudioAssetEntity) -> Unit)? = null
-
-        private fun publish() {
-            stream.value = rows.values.sortedWith(
-                compareByDescending<AudioAssetEntity> { it.createdAt }.thenByDescending { it.id }
-            )
-        }
-
-        fun snapshot(): Map<Long, AudioAssetEntity> = synchronized(rows) { LinkedHashMap(rows) }
-
-        fun restore(snapshot: Map<Long, AudioAssetEntity>) = synchronized(rows) {
-            rows.clear()
-            rows.putAll(snapshot)
-            publish()
-        }
-
-        override fun observeAll(): Flow<List<AudioAssetEntity>> = stream
-
-        override suspend fun getAll(): List<AudioAssetEntity> = synchronized(rows) {
-            rows.values.sortedWith(
-                compareByDescending<AudioAssetEntity> { it.createdAt }.thenByDescending { it.id }
-            )
-        }
-
-        override suspend fun find(id: Long): AudioAssetEntity? = synchronized(rows) { rows[id] }
-
-        override suspend fun findByStorageKey(storageKey: String): AudioAssetEntity? = synchronized(rows) {
-            rows.values.firstOrNull { it.storageKey == storageKey }
-        }
-
-        override suspend fun allStorageKeys(): List<String> = synchronized(rows) {
-            rows.values.map { it.storageKey }
-        }
-
-        override suspend fun insert(asset: AudioAssetEntity): Long {
-            onInsertBeforeStore?.invoke(asset)
-            failOnInsert?.let { throw it() }
-            val stored = synchronized(rows) {
-                require(rows.values.none { it.storageKey == asset.storageKey }) {
-                    "Duplicate storageKey: ${asset.storageKey}"
-                }
-                val id = if (asset.id == 0L) nextId++ else asset.id
-                if (id >= nextId) nextId = id + 1
-                val entity = asset.copy(id = id)
-                rows[id] = entity
-                publish()
-                entity
-            }
-            onInsertAfterStore?.invoke(stored)
-            return stored.id
-        }
-
-        override suspend fun update(asset: AudioAssetEntity): Int = synchronized(rows) {
-            if (!rows.containsKey(asset.id)) return@synchronized 0
-            rows[asset.id] = asset
-            publish()
-            1
-        }
-
-        override suspend fun deleteById(id: Long): Int {
-            failOnDelete?.let { throw it() }
-            return synchronized(rows) {
-                val removed = rows.remove(id) != null
-                if (removed) publish()
-                if (removed) 1 else 0
-            }
-        }
-    }
-
-    private class FakeTransactionRunner(
-        private val audioAssetDao: InMemoryAudioAssetDao,
-        private val bellDao: InMemoryBellDao
-    ) : DatabaseTransactionRunner {
-        override suspend fun <T> runInTransaction(block: suspend () -> T): T {
-            val audioSnapshot = audioAssetDao.snapshot()
-            val bellsSnapshot = bellDao.observeAll().first()
-            return try {
-                block()
-            } catch (error: Throwable) {
-                audioAssetDao.restore(audioSnapshot)
-                for (bell in bellsSnapshot) {
-                    bellDao.update(bell)
-                }
-                throw error
-            }
         }
     }
 }

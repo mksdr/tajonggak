@@ -290,6 +290,10 @@ internal class BellRepository(
     private suspend fun current(id: Long, revision: Long): BellEntity? =
         dao.find(id)?.takeIf { it.isEnabled && it.revision == revision }
 
+    internal suspend fun findForPlayback(delivery: BellDelivery): BellEntity? = changes.withLock {
+        withContext(Dispatchers.IO) { current(delivery.id, delivery.revision) }
+    }
+
     // Wait for a registration in progress before deciding whether to start the service.
     suspend fun isCurrent(id: Long, revision: Long): Boolean = changes.withLock {
         withContext(Dispatchers.IO) { current(id, revision) != null }

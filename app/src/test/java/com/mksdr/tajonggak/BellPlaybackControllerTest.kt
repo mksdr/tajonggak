@@ -1,5 +1,6 @@
 package com.mksdr.tajonggak
 
+import java.io.File
 import java.time.DayOfWeek
 import java.time.ZonedDateTime
 import java.util.concurrent.CopyOnWriteArrayList
@@ -10,33 +11,57 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class BellPlaybackControllerTest {
     private lateinit var dao: InMemoryBellDao
     private lateinit var alarms: FakeBellAlarmScheduler
     private lateinit var repository: BellRepository
+    private lateinit var assetDao: InMemoryAudioAssetDao
+    private lateinit var audioAssets: AudioAssetRepository
+    private val unavailablePlaybackFiles = CopyOnWriteArrayList<Pair<Long, AudioFileAvailability>>()
     private lateinit var scope: CoroutineScope
     private var now = ZonedDateTime.parse("2026-12-14T07:59:00+09:00[Asia/Seoul]")
     private var monotonicNow = 1_000L
+
+    @get:Rule val tempFiles = TemporaryFolder()
 
     @Before
     fun setUp() {
         dao = InMemoryBellDao()
         alarms = FakeBellAlarmScheduler()
+        assetDao = InMemoryAudioAssetDao()
+        val mutationLock = Mutex()
         repository = BellRepository(
             dao = dao,
             alarms = alarms,
             monotonicNowMillis = { monotonicNow },
+            changes = mutationLock,
             now = { now }
+        )
+        audioAssets = AudioAssetRepository(
+            audioAssetDao = assetDao,
+            bellDao = dao,
+            transactionRunner = FakeTransactionRunner(assetDao, dao),
+            fileStore = AudioFileStore(tempFiles.root),
+            metadataProbe = FakeAudioMetadataProbe(),
+            bellMutationLock = mutationLock,
+            onPlaybackFileUnavailable = { assetId, availability ->
+                unavailablePlaybackFiles += assetId to availability
+            }
         )
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     }
@@ -56,12 +81,15 @@ class BellPlaybackControllerTest {
         private val counter = AtomicInteger(0)
         val activeInstances = AtomicInteger(0)
         val maxConcurrentInstances = AtomicInteger(0)
+        val specs = CopyOnWriteArrayList<BellPlaybackSpec>()
 
         override suspend fun play(
             spec: BellPlaybackSpec,
             onReadyToStart: suspend () -> Boolean,
-            canStartNow: () -> Boolean
+            canStartNow: () -> Boolean,
+            onStarted: () -> Unit
         ): BellAudioPlayResult {
+            specs += spec
             val active = activeInstances.incrementAndGet()
             maxConcurrentInstances.accumulateAndGet(active, ::maxOf)
             val index = counter.getAndIncrement()
@@ -83,10 +111,13 @@ class BellPlaybackControllerTest {
         },
         retirementMaxAttempts: Int = 3,
         retirementRetryDelayMillis: Long = 0L,
-        onDurableRecoveryNeeded: (Long?) -> Unit = {}
+        onDurableRecoveryNeeded: (Long?) -> Unit = {},
+        playbackCoordinator: PlaybackCoordinator = PlaybackCoordinator()
     ): BellPlaybackController = BellPlaybackController(
         repository = repository,
+        audioAssets = audioAssets,
         audioPlayer = audioPlayer,
+        playbackCoordinator = playbackCoordinator,
         scope = controllerScope,
         onIdle = { startId ->
             idleIds += startId
@@ -103,7 +134,9 @@ class BellPlaybackControllerTest {
         name: String,
         trigger: ZonedDateTime,
         days: Set<DayOfWeek> = emptySet(),
-        id: Long = 0L
+        id: Long = 0L,
+        audioAssetId: Long? = null,
+        volume: Int = DEFAULT_BELL_VOLUME
     ): BellEntity {
         val bellId = dao.seed(
             BellEntity(
@@ -114,7 +147,9 @@ class BellPlaybackControllerTest {
                 daysMask = days.toDaysMask(),
                 isEnabled = true,
                 triggerAtMillis = trigger.toInstant().toEpochMilli(),
-                revision = 1L
+                revision = 1L,
+                audioAssetId = audioAssetId,
+                volume = volume
             )
         )
         val saved = checkNotNull(dao.find(bellId))
@@ -123,6 +158,23 @@ class BellPlaybackControllerTest {
     }
 
     private fun BellEntity.delivery() = BellDelivery(id, revision)
+
+    private suspend fun addClip(key: String): Pair<Long, File> {
+        val file = tempFiles.newFile(key).also { it.writeBytes(byteArrayOf(1, 2, 3)) }
+        val id = assetDao.insert(
+            AudioAssetEntity(
+                name = key,
+                storageKey = key,
+                originalDurationMillis = 360_000L,
+                startOffsetMillis = 10_000L,
+                playbackDurationMillis = MAX_PLAYBACK_DURATION_MILLIS,
+                fileSizeBytes = file.length(),
+                createdAt = 0L,
+                updatedAt = 0L
+            )
+        )
+        return id to file
+    }
 
     @Test
     fun sameTriggerReverseOrderKeepsActiveUninterruptedAndPlaysQueuedInAscendingBellIdOrder() = runBlocking {
@@ -186,7 +238,8 @@ class BellPlaybackControllerTest {
     @Test
     fun sameTriggerQueuedBellExpiringPast60SecondsIsRetiredWithoutPlaying() = runBlocking {
         val trigger = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
-        val playing = addBellAt("재생 중", trigger, id = 1L)
+        val (assetId, file) = addClip("five-minute-expiry.audio")
+        val playing = addBellAt("재생 중", trigger, id = 1L, audioAssetId = assetId, volume = 0)
         val queuedOnce = addBellAt("만료 1회", trigger, days = emptySet(), id = 2L)
         val queuedRepeat = addBellAt("만료 반복", trigger, days = setOf(DayOfWeek.MONDAY), id = 3L)
         now = trigger
@@ -210,6 +263,10 @@ class BellPlaybackControllerTest {
         val controller = createController(audio, idleSignal = allDone)
         controller.onStartCommand(1, playing.delivery())
         withTimeout(5_000) { firstPlaying.await() }
+        assertEquals(
+            BellPlaybackSpec(MAX_PLAYBACK_DURATION_MILLIS, BellAudioSource.CustomFile(file), 10_000L, 0),
+            audio.specs.single()
+        )
 
         controller.onStartCommand(2, queuedOnce.delivery())
         controller.onStartCommand(3, queuedRepeat.delivery())
@@ -312,7 +369,8 @@ class BellPlaybackControllerTest {
     fun laterTriggerPreemptsActiveAfterCleanReleaseAndSilentlyRetiresEarlierQueueWithoutDelay() = runBlocking {
         val t0 = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
         val t1 = t0.plusSeconds(10)
-        val activeEarlier = addBellAt("이전 재생", t0, id = 1L)
+        val (assetId, file) = addClip("five-minute-preemption.audio")
+        val activeEarlier = addBellAt("이전 재생", t0, id = 1L, audioAssetId = assetId, volume = 50)
         val queuedEarlierOnce = addBellAt("이전 대기 1회", t0, days = emptySet(), id = 2L)
         val queuedEarlierRepeat = addBellAt("이전 대기 반복", t0, days = setOf(DayOfWeek.MONDAY), id = 3L)
         val later = addBellAt("후속 선점", t1, id = 4L)
@@ -361,6 +419,10 @@ class BellPlaybackControllerTest {
         )
         controller.onStartCommand(1, activeEarlier.delivery())
         withTimeout(5_000) { firstPlaying.await() }
+        assertEquals(
+            BellPlaybackSpec(MAX_PLAYBACK_DURATION_MILLIS, BellAudioSource.CustomFile(file), 10_000L, 50),
+            audio.specs.single()
+        )
         controller.onStartCommand(2, queuedEarlierOnce.delivery())
         controller.onStartCommand(3, queuedEarlierRepeat.delivery())
         withTimeout(5_000) {
@@ -1079,32 +1141,11 @@ class BellPlaybackControllerTest {
             }
         }
 
-        val startCalls = AtomicInteger(0)
-        val releaseCalls = AtomicInteger(0)
+        val fake = FakeBellMediaPlayer()
         val realAudioPlayer = MediaPlayerBellAudioPlayer(
             sourceKeys = listOf("ALARM"),
             resolveSource = { "uri://$it" },
-            createPlayer = {
-                object : BellMediaPlayer<String> {
-                    private var onPrepared: (() -> Unit)? = null
-                    override fun configure(source: String, looping: Boolean) = Unit
-                    override fun setOnPreparedListener(listener: () -> Unit) {
-                        onPrepared = listener
-                    }
-                    override fun setOnErrorListener(listener: (Int, Int) -> Boolean) = Unit
-                    override fun setOnCompletionListener(listener: () -> Unit) = Unit
-                    override fun prepareAsync() {
-                        onPrepared?.invoke()
-                    }
-                    override fun start() {
-                        startCalls.incrementAndGet()
-                    }
-                    override fun stop() = Unit
-                    override fun release() {
-                        releaseCalls.incrementAndGet()
-                    }
-                }
-            },
+            createPlayer = { fake },
             ioDispatcher = Dispatchers.Unconfined,
             awaitPlayback = { _, _ -> },
             onLogWarning = { _, _ -> }
@@ -1115,9 +1156,181 @@ class BellPlaybackControllerTest {
         controller.onStartCommand(1, bell.delivery())
         assertEquals(1, withTimeout(5_000) { done.await() })
 
-        assertEquals(0, startCalls.get())
-        assertEquals(1, releaseCalls.get())
+        assertEquals(0, fake.startCount.get())
+        assertEquals(1, fake.releaseCount.get())
         val advanced = checkNotNull(dao.find(bell.id))
         assertTrue(advanced.revision > bell.revision)
+    }
+
+    @Test
+    fun queuedBellsUseUpdatedClipAndFallBackWithStoredVolumesForUnavailableAudio() = runBlocking {
+        val trigger = now.plusMinutes(1)
+        val first = addBellAt("먼저 재생", trigger)
+        val (editedAsset, editedFile) = addClip("edited.audio")
+        val (deletedAsset, deletedFile) = addClip("deleted.audio")
+        val (missingAsset, missingFile) = addClip("missing.audio")
+        val (emptyAsset, emptyFile) = addClip("empty.audio")
+        val edited = addBellAt("구간 수정", trigger, audioAssetId = editedAsset, volume = 50)
+        val deleted = addBellAt("음원 삭제", trigger, audioAssetId = deletedAsset, volume = 35)
+        val missing = addBellAt("파일 유실", trigger, audioAssetId = missingAsset, volume = 0)
+        val unreadable = addBellAt("빈 파일", trigger, audioAssetId = emptyAsset, volume = 65)
+        val started = CompletableDeferred<Unit>()
+        val unblock = CompletableDeferred<Unit>()
+        val done = CompletableDeferred<Int>()
+        now = trigger
+
+        val audio = ScriptedAudioPlayer { index, onReadyToStart, canStartNow ->
+            assertTrue(onReadyToStart())
+            assertTrue(canStartNow())
+            if (index == 0) {
+                started.complete(Unit)
+                withTimeout(5_000) { unblock.await() }
+            }
+            BellAudioPlayResult.PLAYED
+        }
+        val controller = createController(audio, idleSignal = done)
+        controller.onStartCommand(1, first.delivery())
+        try {
+            withTimeout(5_000) { started.await() }
+            controller.onStartCommand(2, edited.delivery())
+            controller.onStartCommand(3, deleted.delivery())
+            controller.onStartCommand(4, missing.delivery())
+            controller.onStartCommand(5, unreadable.delivery())
+            withTimeout(5_000) {
+                while (controller.snapshotQueuedIds() != listOf(edited.id, deleted.id, missing.id, unreadable.id)) yield()
+            }
+
+            assertTrue(audioAssets.updateClip(editedAsset, 2_400L, 20_000L) is AudioAssetResult.Success)
+            assertTrue(audioAssets.delete(deletedAsset) is AudioAssetResult.Success)
+            assertFalse(deletedFile.exists())
+            assertTrue(missingFile.delete())
+            emptyFile.writeBytes(byteArrayOf())
+        } finally {
+            unblock.complete(Unit)
+        }
+
+        assertEquals(5, withTimeout(5_000) { done.await() })
+        assertEquals(
+            listOf(
+                BellPlaybackSpec(),
+                BellPlaybackSpec(20_000L, BellAudioSource.CustomFile(editedFile), 2_400L, 50),
+                BellPlaybackSpec(volumePercent = 35),
+                BellPlaybackSpec(volumePercent = 0),
+                BellPlaybackSpec(volumePercent = 65)
+            ),
+            audio.specs.toList()
+        )
+        assertEquals(
+            listOf(missingAsset to AudioFileAvailability.Missing, emptyAsset to AudioFileAvailability.UnreadableOrCorrupted),
+            unavailablePlaybackFiles.toList()
+        )
+        for (bell in listOf(first, edited, deleted, missing, unreadable)) {
+            assertFalse(checkNotNull(dao.find(bell.id)).isEnabled)
+        }
+        assertEquals(0, repository.activeProtectedDeliveryCount())
+    }
+
+    @Test
+    fun customSeekCrossingDeliveryWindowRetiresOccurrenceWithoutFallback() = runBlocking {
+        val trigger = now.plusMinutes(1)
+        val (assetId, _) = addClip("slow-seek.audio")
+        val bell = addBellAt("탐색 중 만료", trigger, audioAssetId = assetId)
+        val seeking = CompletableDeferred<Unit>()
+        val fake = FakeBellMediaPlayer(onSeek = { _, _ -> seeking.complete(Unit) })
+        val fallbackLookups = AtomicInteger(0)
+        val audio = MediaPlayerBellAudioPlayer(
+            sourceKeys = listOf("ALARM", "RINGTONE"),
+            resolveSource = {
+                fallbackLookups.incrementAndGet()
+                it
+            },
+            createPlayer = { fake },
+            onLogWarning = { _, _ -> }
+        )
+        val done = CompletableDeferred<Int>()
+        val controller = createController(audio, idleSignal = done)
+        now = trigger.plusNanos(59_999_000_000L)
+        controller.onStartCommand(1, bell.delivery())
+
+        try {
+            withTimeout(5_000) { seeking.await() }
+            assertEquals(0, fake.startCount.get())
+            now = trigger.plusSeconds(60L)
+            fake.triggerSeekComplete()
+            assertEquals(1, withTimeout(5_000) { done.await() })
+            assertEquals(0, fake.startCount.get())
+            assertEquals(1, fake.releaseCount.get())
+            assertEquals(0, fallbackLookups.get())
+            assertFalse(checkNotNull(dao.find(bell.id)).isEnabled)
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test
+    fun scheduledPlaybackInterruptsPreviewThenLaterBellPreemptsCustomSeekWithoutFallback() = runBlocking {
+        val trigger = now.plusMinutes(1)
+        val (assetId, _) = addClip("preempt-seek.audio")
+        val first = addBellAt("탐색 중 선점", trigger, audioAssetId = assetId)
+        val laterTrigger = trigger.plusSeconds(10L)
+        val later = addBellAt("후속 종소리", laterTrigger)
+        val events = CopyOnWriteArrayList<String>()
+        val seeking = CompletableDeferred<Unit>()
+        val coordinator = PlaybackCoordinator()
+        val custom = FakeBellMediaPlayer(
+            onSeek = { _, _ -> seeking.complete(Unit) },
+            onRelease = { events += "custom release" }
+        )
+        val alarm = FakeBellMediaPlayer(onStart = { events += "alarm start" })
+        val players = listOf(custom, alarm).iterator()
+        val audio = MediaPlayerBellAudioPlayer(
+            sourceKeys = listOf("ALARM", "RINGTONE"),
+            resolveSource = {
+                events += "resolve $it"
+                it
+            },
+            createPlayer = { players.next() },
+            awaitPlayback = { _, _ -> },
+            onLogWarning = { _, _ -> }
+        )
+        val previews = AudioPreviewPlayer(
+            audioPlayer = MediaPlayerBellAudioPlayer(
+                sourceKeys = emptyList<String>(),
+                resolveSource = { throw AssertionError("Preview must never resolve system audio") },
+                createPlayer = { FakeBellMediaPlayer(onRelease = { events += "preview release" }) },
+                awaitPlayback = { _, earlyEnd -> earlyEnd.await() },
+                onLogWarning = { _, _ -> }
+            ),
+            coordinator = coordinator,
+            scope = scope
+        )
+        val done = CompletableDeferred<Int>()
+        val controller = createController(audio, idleSignal = done, playbackCoordinator = coordinator)
+        now = trigger
+
+        try {
+            previews.play(File("preview.audio"))
+            withTimeout(5_000) { previews.state.first { it == AudioPreviewState.PLAYING } }
+            assertEquals(first, dao.find(first.id))
+            assertEquals(0, repository.activeProtectedDeliveryCount())
+            controller.onStartCommand(1, first.delivery())
+            withTimeout(5_000) { seeking.await() }
+            assertEquals(listOf("preview release"), events.toList())
+            assertTrue(checkNotNull(dao.find(first.id)).isEnabled)
+
+            now = laterTrigger
+            controller.onStartCommand(2, later.delivery())
+            assertEquals(2, withTimeout(5_000) { done.await() })
+            custom.triggerSeekComplete()
+            assertEquals(listOf("preview release", "custom release", "resolve ALARM", "alarm start"), events.toList())
+            assertEquals(0, custom.startCount.get())
+            assertEquals(1, custom.releaseCount.get())
+            assertFalse(checkNotNull(dao.find(first.id)).isEnabled)
+            assertFalse(checkNotNull(dao.find(later.id)).isEnabled)
+            assertEquals(0, repository.activeProtectedDeliveryCount())
+        } finally {
+            previews.stop()
+            controller.destroy()
+        }
     }
 }

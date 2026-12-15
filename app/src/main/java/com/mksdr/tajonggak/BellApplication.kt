@@ -1,13 +1,25 @@
 package com.mksdr.tajonggak
 
 import android.app.Application
+import android.os.Handler
+import android.os.HandlerThread
 import androidx.room.Room
 import java.io.File
 import java.time.ZonedDateTime
+import kotlinx.coroutines.android.asCoroutineDispatcher
 import kotlinx.coroutines.sync.Mutex
 
 class BellApplication : Application() {
     private val bellMutationLock = Mutex()
+    internal val playbackCoordinator = PlaybackCoordinator()
+
+    // MediaPlayer operations and callbacks share a Looper off the UI thread.
+    private val audioDispatcher by lazy {
+        val audioThread = HandlerThread("BellAudio").apply { start() }
+        Handler(audioThread.looper).asCoroutineDispatcher("BellAudio")
+    }
+
+    internal fun createBellAudioPlayer(): BellAudioPlayer = createAndroidBellAudioPlayer(this, audioDispatcher)
 
     internal val database: BellDatabase by lazy {
         Room.databaseBuilder(this, BellDatabase::class.java, "bells.db")
