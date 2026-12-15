@@ -1,9 +1,29 @@
+import groovy.json.JsonSlurper
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ksp)
     alias(libs.plugins.androidx.room)
 }
+
+val releaseManifest = JsonSlurper().parseText(
+    providers.fileContents(rootProject.layout.projectDirectory.file(".release-please-manifest.json")).asText.get(),
+) as Map<*, *>
+val appVersion = if (releaseManifest.isEmpty()) {
+    val releaseConfig = JsonSlurper().parseText(
+        providers.fileContents(rootProject.layout.projectDirectory.file("release-please-config.json")).asText.get(),
+    ) as Map<*, *>
+    releaseConfig["initial-version"] as? String ?: error("Release Please initial-version is missing")
+} else {
+    releaseManifest["."] as? String ?: error("The Release Please root package version is missing")
+}
+
+val versionParts = Regex("(0|[1-9][0-9]{0,3})\\.(0|[1-9][0-9]{0,2})\\.(0|[1-9][0-9]{0,2})")
+    .matchEntire(appVersion)?.destructured ?: error("Invalid Android release version: $appVersion")
+val (major, minor, patch) = versionParts
+val appVersionCode = major.toLong() * 1_000_000 + minor.toLong() * 1_000 + patch.toLong()
+require(appVersionCode in 1L..2_100_000_000L) { "Android versionCode out of range: $appVersionCode" }
 
 room {
     schemaDirectory("$projectDir/schemas")
@@ -19,8 +39,8 @@ android {
         applicationId = "com.mksdr.tajonggak"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = appVersionCode.toInt()
+        versionName = appVersion
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
