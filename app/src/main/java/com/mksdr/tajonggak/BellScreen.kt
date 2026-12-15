@@ -1,18 +1,55 @@
 package com.mksdr.tajonggak
 
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedCard
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.TimePickerLayoutType
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.rememberTimePickerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -20,6 +57,9 @@ import java.time.DayOfWeek
 import java.time.LocalTime
 import java.time.format.TextStyle
 import java.util.Locale
+import kotlin.math.roundToInt
+
+private const val NO_ENTITY_ID_SENTINEL = -1L
 
 private val DayOfWeek.label: String
     get() = getDisplayName(TextStyle.SHORT, Locale.KOREAN)
@@ -41,7 +81,9 @@ internal val BellItemSaver = listSaver<BellItem?, Any>(
             bell.minute,
             bell.selectedDays.toDaysMask(),
             bell.isEnabled,
-            bell.failureReason.storageCode
+            bell.failureReason.storageCode,
+            bell.audioAssetId ?: NO_ENTITY_ID_SENTINEL,
+            bell.volume
         )
     },
     restore = { saved ->
@@ -53,12 +95,52 @@ internal val BellItemSaver = listSaver<BellItem?, Any>(
             minute = saved[3] as Int,
             selectedDays = (saved[4] as Int).toDays(),
             isEnabled = saved[5] as Boolean,
-            failureReason = restoreScheduleFailureReason(saved.getOrNull(6))
+            failureReason = restoreScheduleFailureReason(saved.getOrNull(6)),
+            audioAssetId = (saved.getOrNull(7) as? Long)?.takeIf { it > 0L },
+            volume = (saved.getOrNull(8) as? Int)?.coerceIn(MIN_BELL_VOLUME, MAX_BELL_VOLUME)
+                ?: DEFAULT_BELL_VOLUME
         )
     }
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+internal data class BellEditorDraft(
+    val editingBellId: Long?,
+    val name: String,
+    val hour: Int,
+    val minute: Int,
+    val daysMask: Int,
+    val audioAssetId: Long?,
+    val volume: Int
+)
+
+internal val BellEditorDraftSaver = listSaver<BellEditorDraft?, Any>(
+    save = { draft ->
+        if (draft == null) emptyList()
+        else listOf(
+            draft.editingBellId ?: NO_ENTITY_ID_SENTINEL,
+            draft.name,
+            draft.hour,
+            draft.minute,
+            draft.daysMask,
+            draft.audioAssetId ?: NO_ENTITY_ID_SENTINEL,
+            draft.volume
+        )
+    },
+    restore = { saved ->
+        if (saved.isEmpty()) null
+        else BellEditorDraft(
+            editingBellId = (saved[0] as Long).takeIf { it > 0L },
+            name = saved[1] as String,
+            hour = saved[2] as Int,
+            minute = saved[3] as Int,
+            daysMask = saved[4] as Int,
+            audioAssetId = (saved.getOrNull(5) as? Long)?.takeIf { it > 0L },
+            volume = (saved.getOrNull(6) as? Int)?.coerceIn(MIN_BELL_VOLUME, MAX_BELL_VOLUME)
+                ?: DEFAULT_BELL_VOLUME
+        )
+    }
+)
+
 @Composable
 fun BellScreen(
     bells: List<BellItem>,
@@ -71,36 +153,348 @@ fun BellScreen(
     onDismiss: () -> Unit,
     permissionModel: ExactAlarmPermissionModel = exactAlarmPermissionModel()
 ) {
-    var adding by rememberSaveable { mutableStateOf(false) }
-    var editing by rememberSaveable(stateSaver = BellItemSaver) { mutableStateOf<BellItem?>(null) }
+    BellScreen(
+        bells = bells,
+        audioAssets = emptyList(),
+        unavailableAudioAssets = emptyMap(),
+        audioUiState = AudioUiState(),
+        previewUiState = AudioPreviewUiState(),
+        needsAccess = needsAccess,
+        onAdd = { name, hour, minute, days, _, _ -> onAdd(name, hour, minute, days) },
+        onUpdate = { id, name, hour, minute, days, _, _ -> onUpdate(id, name, hour, minute, days) },
+        onToggle = onToggle,
+        onDelete = onDelete,
+        onSettings = onSettings,
+        onDismiss = onDismiss,
+        onImportAudio = {},
+        onCancelImportAudio = {},
+        onEditAudio = {},
+        onSaveAudioEditor = { _, _, _ -> },
+        onCancelAudioEditor = {},
+        onDeleteAudio = {},
+        onPreviewAudio = {},
+        onPreviewEditorClip = { _, _ -> },
+        onStopPreview = {},
+        onDismissAudioError = {},
+        onConsumeBellAudioSelection = {},
+        onConsumeDeletedAudioAsset = {},
+        permissionModel = permissionModel
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun BellScreen(
+    bells: List<BellItem>,
+    audioAssets: List<AudioAsset>,
+    unavailableAudioAssets: Map<Long, AudioFileAvailability>,
+    audioUiState: AudioUiState,
+    previewUiState: AudioPreviewUiState,
+    needsAccess: Boolean,
+    onAdd: (String, Int, Int, Set<DayOfWeek>, Long?, Int) -> Unit,
+    onUpdate: (Long, String, Int, Int, Set<DayOfWeek>, Long?, Int) -> Unit,
+    onToggle: (Long, Boolean) -> Unit,
+    onDelete: (Long) -> Unit,
+    onSettings: () -> Unit,
+    onDismiss: () -> Unit,
+    onImportAudio: (assignToBellOnSave: Boolean) -> Unit,
+    onCancelImportAudio: () -> Unit,
+    onEditAudio: (AudioAsset) -> Unit,
+    onSaveAudioEditor: (String, Long, Long) -> Unit,
+    onCancelAudioEditor: () -> Unit,
+    onDeleteAudio: (Long) -> Unit,
+    onPreviewAudio: (Long) -> Unit,
+    onPreviewEditorClip: (Long, Long) -> Unit,
+    onStopPreview: () -> Unit,
+    onDismissAudioError: () -> Unit,
+    onConsumeBellAudioSelection: (Long) -> Unit,
+    onConsumeDeletedAudioAsset: (Long) -> Unit,
+    permissionModel: ExactAlarmPermissionModel = exactAlarmPermissionModel()
+) {
+    var destination by rememberSaveable { mutableStateOf(AppDestination.BELL_LIST) }
+    var editorDraft by rememberSaveable(stateSaver = BellEditorDraftSaver) {
+        mutableStateOf<BellEditorDraft?>(null)
+    }
+    val assetsById = remember(audioAssets) { audioAssets.associateBy { it.id } }
+
+    LaunchedEffect(audioUiState.pendingBellAudioSelection) {
+        val selection = audioUiState.pendingBellAudioSelection ?: return@LaunchedEffect
+        if (editorDraft != null) {
+            editorDraft = editorDraft?.copy(audioAssetId = selection.assetId)
+            destination = AppDestination.BELL_LIST
+        }
+        onConsumeBellAudioSelection(selection.eventId)
+    }
+
+    LaunchedEffect(audioUiState.deletedAudioAssetEvent) {
+        val deleted = audioUiState.deletedAudioAssetEvent ?: return@LaunchedEffect
+        if (editorDraft?.audioAssetId == deleted.assetId) {
+            editorDraft = editorDraft?.copy(audioAssetId = null)
+        }
+        onConsumeDeletedAudioAsset(deleted.eventId)
+    }
+
+    val editorSession = audioUiState.editorSession
+    when {
+        editorSession != null -> {
+            AudioEditorScreen(
+                session = editorSession,
+                previewUiState = previewUiState,
+                isSaving = audioUiState.isSaving,
+                errorMessage = audioUiState.errorMessage,
+                onPreviewClip = onPreviewEditorClip,
+                onStopPreview = onStopPreview,
+                onSave = onSaveAudioEditor,
+                onCancel = onCancelAudioEditor,
+                onDismissError = onDismissAudioError
+            )
+        }
+        destination == AppDestination.AUDIO_LIBRARY || destination == AppDestination.AUDIO_PICKER -> {
+            val isPickerMode = destination == AppDestination.AUDIO_PICKER && editorDraft != null
+            AudioLibraryScreen(
+                mode = if (isPickerMode) AudioLibraryMode.PICKER else AudioLibraryMode.MANAGE,
+                audioAssets = audioAssets,
+                bells = bells,
+                unavailableAudioAssets = unavailableAudioAssets,
+                selectedAudioAssetId = if (isPickerMode) editorDraft?.audioAssetId else null,
+                previewUiState = previewUiState,
+                isImporting = audioUiState.isImporting,
+                errorMessage = audioUiState.errorMessage,
+                onBack = {
+                    destination = AppDestination.BELL_LIST
+                },
+                onImportAudio = { onImportAudio(isPickerMode) },
+                onSelectAudio = { selectedAssetId ->
+                    editorDraft = editorDraft?.copy(audioAssetId = selectedAssetId)
+                    destination = AppDestination.BELL_LIST
+                },
+                onEditAudio = onEditAudio,
+                onDeleteAudio = onDeleteAudio,
+                onPreviewAudio = onPreviewAudio,
+                onStopPreview = onStopPreview,
+                onDismissError = onDismissAudioError
+            )
+        }
+        else -> {
+            BellListContent(
+                bells = bells,
+                assetsById = assetsById,
+                unavailableAudioAssets = unavailableAudioAssets,
+                audioErrorMessage = if (editorDraft == null) audioUiState.errorMessage else null,
+                permissionModel = permissionModel,
+                onOpenAudioLibrary = {
+                    onStopPreview()
+                    destination = AppDestination.AUDIO_LIBRARY
+                },
+                onStartAddBell = {
+                    val defaultTime = LocalTime.now().plusMinutes(1)
+                    editorDraft = BellEditorDraft(
+                        editingBellId = null,
+                        name = "",
+                        hour = defaultTime.hour,
+                        minute = defaultTime.minute,
+                        daysMask = 0,
+                        audioAssetId = null,
+                        volume = DEFAULT_BELL_VOLUME
+                    )
+                },
+                onStartEditBell = { bell ->
+                    editorDraft = BellEditorDraft(
+                        editingBellId = bell.id,
+                        name = bell.name,
+                        hour = bell.hour,
+                        minute = bell.minute,
+                        daysMask = bell.selectedDays.toDaysMask(),
+                        audioAssetId = bell.audioAssetId,
+                        volume = bell.volume
+                    )
+                },
+                onToggle = onToggle,
+                onDelete = onDelete,
+                onSettings = onSettings,
+                onDismissAudioError = onDismissAudioError
+            )
+
+            val currentDraft = editorDraft
+            if (currentDraft != null) {
+                BellEditorDialog(
+                    draft = currentDraft,
+                    assetsById = assetsById,
+                    unavailableAudioAssets = unavailableAudioAssets,
+                    isImportingAudio = audioUiState.isImporting,
+                    audioErrorMessage = audioUiState.errorMessage,
+                    onUpdateDraft = { transform ->
+                        editorDraft = editorDraft?.let(transform)
+                    },
+                    onOpenAudioPicker = {
+                        onStopPreview()
+                        destination = AppDestination.AUDIO_PICKER
+                    },
+                    onImportAudioForBell = {
+                        onImportAudio(true)
+                    },
+                    onDismissAudioError = onDismissAudioError,
+                    onDismiss = {
+                        onDismissAudioError()
+                        editorDraft = null
+                    },
+                    onSave = { name, hour, minute, days, audioAssetId, volume ->
+                        val targetId = currentDraft.editingBellId
+                        editorDraft = null
+                        if (targetId == null) {
+                            onAdd(name, hour, minute, days, audioAssetId, volume)
+                        } else {
+                            onUpdate(targetId, name, hour, minute, days, audioAssetId, volume)
+                        }
+                    }
+                )
+            }
+
+            if (needsAccess) {
+                AlertDialog(
+                    onDismissRequest = onDismiss,
+                    title = { Text("정확한 알람 권한이 필요합니다") },
+                    text = {
+                        Text(
+                            when (permissionModel) {
+                                ExactAlarmPermissionModel.USE_EXACT_ALARM ->
+                                    "기기 설정이나 정책으로 정확한 알람 예약이 제한되어 있습니다. 앱 설정을 확인해 주세요."
+                                else ->
+                                    "설정에서 ‘알람 및 리마인더’를 허용해 주세요. 권한이 허용되면 예약에 실패한 종소리가 자동으로 다시 예약되며, 직접 끈 종소리는 꺼진 상태로 유지됩니다."
+                            }
+                        )
+                    },
+                    confirmButton = {
+                        if (permissionModel != ExactAlarmPermissionModel.NONE) {
+                            TextButton(onClick = onSettings) { Text("설정 열기") }
+                        }
+                    },
+                    dismissButton = { TextButton(onClick = onDismiss) { Text("나중에") } }
+                )
+            }
+        }
+    }
+
+    if (audioUiState.isImporting) {
+        AudioImportLoadingDialog(onCancel = onCancelImportAudio)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BellListContent(
+    bells: List<BellItem>,
+    assetsById: Map<Long, AudioAsset>,
+    unavailableAudioAssets: Map<Long, AudioFileAvailability>,
+    audioErrorMessage: String?,
+    permissionModel: ExactAlarmPermissionModel,
+    onOpenAudioLibrary: () -> Unit,
+    onStartAddBell: () -> Unit,
+    onStartEditBell: (BellItem) -> Unit,
+    onToggle: (Long, Boolean) -> Unit,
+    onDelete: (Long) -> Unit,
+    onSettings: () -> Unit,
+    onDismissAudioError: () -> Unit
+) {
     val hasPermissionBlockedBells = bells.any { it.needsExactAlarmPermission }
     Scaffold(
-        topBar = { TopAppBar(title = { Text("종소리") }) },
+        topBar = {
+            TopAppBar(
+                title = { Text("종소리") },
+                actions = {
+                    TextButton(
+                        onClick = onOpenAudioLibrary,
+                        modifier = Modifier
+                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                            .semantics { contentDescription = "음원 관리" }
+                    ) {
+                        Text("음원 관리")
+                    }
+                }
+            )
+        },
         floatingActionButton = {
             FloatingActionButton(
-                onClick = {
-                    editing = null
-                    adding = true
-                },
+                onClick = onStartAddBell,
                 modifier = Modifier.semantics { contentDescription = "종소리 추가" }
             ) { Text("+", style = MaterialTheme.typography.headlineMedium) }
         }
     ) { padding ->
         if (bells.isEmpty()) {
             Column(
-                modifier = Modifier.fillMaxSize().padding(padding),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .padding(horizontal = 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
             ) {
+                if (audioErrorMessage != null) {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 16.dp)
+                    ) {
+                        Column(Modifier.padding(16.dp)) {
+                            Text(
+                                text = audioErrorMessage,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                TextButton(onClick = onDismissAudioError) { Text("닫기") }
+                            }
+                        }
+                    }
+                }
                 Text("등록된 종소리가 없습니다", style = MaterialTheme.typography.titleMedium)
-                Text("+ 버튼으로 5초 동안 울릴 종을 추가하세요.")
+                Text("+ 버튼으로 새 종소리를 추가하세요.")
             }
         } else {
             LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(padding),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 96.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                if (audioErrorMessage != null) {
+                    item(key = "bell-list-audio-error") {
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.errorContainer
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                Modifier.padding(
+                                    start = 16.dp,
+                                    top = 12.dp,
+                                    end = 16.dp,
+                                    bottom = 4.dp
+                                )
+                            ) {
+                                Text(
+                                    text = audioErrorMessage,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    TextButton(onClick = onDismissAudioError) { Text("닫기") }
+                                }
+                            }
+                        }
+                    }
+                }
                 if (hasPermissionBlockedBells) {
                     item(key = "exact-alarm-permission-banner") {
                         Card(
@@ -148,30 +542,64 @@ fun BellScreen(
                     }
                 }
                 items(bells, key = { it.id }) { bell ->
+                    val audioSummary = formatBellAudioSummary(bell.audioAssetId, assetsById)
+                    val volumeSummary = formatBellVolumeSummary(bell.volume)
+                    val audioWarning = bell.audioAssetId
+                        ?.let { unavailableAudioAssets[it] }
+                        ?.toBellCardWarningMessage()
                     Card(
-                        onClick = {
-                            adding = false
-                            editing = bell
-                        },
+                        onClick = { onStartEditBell(bell) },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(Modifier.padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 8.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
-                                    Text(bell.name, style = MaterialTheme.typography.titleMedium)
+                                    Text(
+                                        text = bell.name,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                     Text(
                                         "%02d:%02d".format(Locale.KOREA, bell.hour, bell.minute),
                                         style = MaterialTheme.typography.headlineLarge,
                                         color = if (bell.isEnabled) MaterialTheme.colorScheme.primary
                                             else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
-                                    Text(bell.selectedDays.sorted().joinToString(" ") { it.label }
-                                        .ifEmpty { "한 번만" })
+                                    Text(
+                                        bell.selectedDays.sorted().joinToString(" ") { it.label }
+                                            .ifEmpty { "한 번만" }
+                                    )
+                                    Text(
+                                        text = audioSummary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(top = 4.dp)
+                                    )
+                                    Text(
+                                        text = volumeSummary,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (bell.volume <= MIN_BELL_VOLUME) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
                                 }
                                 Switch(
                                     checked = bell.isEnabled,
                                     onCheckedChange = { onToggle(bell.id, it) },
                                     modifier = Modifier.semantics { contentDescription = bell.name }
+                                )
+                            }
+                            if (audioWarning != null) {
+                                Text(
+                                    text = audioWarning,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.padding(top = 4.dp)
                                 )
                             }
                             when (bell.failureReason) {
@@ -200,23 +628,27 @@ fun BellScreen(
                                 if (bell.needsExactAlarmPermission) {
                                     TextButton(
                                         onClick = { onToggle(bell.id, false) },
-                                        modifier = Modifier.semantics {
-                                            contentDescription = "${bell.name} 예약 취소"
-                                        }
+                                        modifier = Modifier
+                                            .defaultMinSize(minHeight = 48.dp)
+                                            .semantics {
+                                                contentDescription = "${bell.name} 예약 취소"
+                                            }
                                     ) {
                                         Text("예약 취소")
                                     }
                                 }
                                 TextButton(
-                                    onClick = {
-                                        adding = false
-                                        editing = bell
-                                    },
-                                    modifier = Modifier.semantics { contentDescription = "${bell.name} 수정" }
+                                    onClick = { onStartEditBell(bell) },
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .semantics { contentDescription = "${bell.name} 수정" }
                                 ) {
                                     Text("수정")
                                 }
-                                TextButton(onClick = { onDelete(bell.id) }) {
+                                TextButton(
+                                    onClick = { onDelete(bell.id) },
+                                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                                ) {
                                     Text("삭제", color = MaterialTheme.colorScheme.error)
                                 }
                             }
@@ -226,75 +658,60 @@ fun BellScreen(
             }
         }
     }
-
-    if (adding || editing != null) {
-        BellEditorDialog(
-            initial = editing,
-            onDismiss = {
-                adding = false
-                editing = null
-            }
-        ) { name, hour, minute, days ->
-            val target = editing
-            adding = false
-            editing = null
-            if (target == null) onAdd(name, hour, minute, days)
-            else onUpdate(target.id, name, hour, minute, days)
-        }
-    }
-    if (needsAccess) {
-        AlertDialog(
-            onDismissRequest = onDismiss,
-            title = { Text("정확한 알람 권한이 필요합니다") },
-            text = {
-                Text(
-                    when (permissionModel) {
-                        ExactAlarmPermissionModel.USE_EXACT_ALARM ->
-                            "기기 설정이나 정책으로 정확한 알람 예약이 제한되어 있습니다. 앱 설정을 확인해 주세요."
-                        else ->
-                            "설정에서 ‘알람 및 리마인더’를 허용해 주세요. 권한이 허용되면 예약에 실패한 종소리가 자동으로 다시 예약되며, 직접 끈 종소리는 꺼진 상태로 유지됩니다."
-                    }
-                )
-            },
-            confirmButton = {
-                if (permissionModel != ExactAlarmPermissionModel.NONE) {
-                    TextButton(onClick = onSettings) { Text("설정 열기") }
-                }
-            },
-            dismissButton = { TextButton(onClick = onDismiss) { Text("나중에") } }
-        )
-    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun BellEditorDialog(
-    initial: BellItem?,
+    draft: BellEditorDraft,
+    assetsById: Map<Long, AudioAsset>,
+    unavailableAudioAssets: Map<Long, AudioFileAvailability>,
+    isImportingAudio: Boolean,
+    audioErrorMessage: String?,
+    onUpdateDraft: ((BellEditorDraft) -> BellEditorDraft) -> Unit,
+    onOpenAudioPicker: () -> Unit,
+    onImportAudioForBell: () -> Unit,
+    onDismissAudioError: () -> Unit,
     onDismiss: () -> Unit,
-    onSave: (String, Int, Int, Set<DayOfWeek>) -> Unit
+    onSave: (String, Int, Int, Set<DayOfWeek>, Long?, Int) -> Unit
 ) {
-    val isEditing = initial != null
-    var name by rememberSaveable(initial?.id) { mutableStateOf(initial?.name.orEmpty()) }
-    var daysMask by rememberSaveable(initial?.id) {
-        mutableIntStateOf(initial?.selectedDays?.toDaysMask() ?: 0)
-    }
-    val days = daysMask.toDays()
-    val defaultTime = remember { LocalTime.now().plusMinutes(1) }
-    val time = key(initial?.id) {
+    val isEditing = draft.editingBellId != null
+    val days = draft.daysMask.toDays()
+    val time = key(draft.editingBellId) {
         rememberTimePickerState(
-            initialHour = initial?.hour ?: defaultTime.hour,
-            initialMinute = initial?.minute ?: defaultTime.minute,
+            initialHour = draft.hour,
+            initialMinute = draft.minute,
             is24Hour = true
         )
     }
 
+    LaunchedEffect(time.hour, time.minute) {
+        onUpdateDraft { current ->
+            if (current.hour == time.hour && current.minute == time.minute) {
+                current
+            } else {
+                current.copy(hour = time.hour, minute = time.minute)
+            }
+        }
+    }
+
+    val selectedAudioSummary = formatBellAudioSummary(draft.audioAssetId, assetsById)
+    val selectedAudioWarning = draft.audioAssetId
+        ?.let { unavailableAudioAssets[it] }
+        ?.toBellEditorWarningMessage()
+
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
-            modifier = Modifier.widthIn(max = 440.dp).fillMaxWidth().padding(8.dp),
+            modifier = Modifier
+                .widthIn(max = 440.dp)
+                .fillMaxWidth()
+                .padding(8.dp),
             shape = MaterialTheme.shapes.extraLarge
         ) {
             Column(
-                Modifier.verticalScroll(rememberScrollState()).padding(vertical = 16.dp),
+                Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -303,35 +720,207 @@ private fun BellEditorDialog(
                     style = MaterialTheme.typography.titleLarge
                 )
                 OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
+                    value = draft.name,
+                    onValueChange = { updated -> onUpdateDraft { it.copy(name = updated) } },
                     label = { Text("종소리 이름") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp)
                 )
                 TimePicker(state = time, layoutType = TimePickerLayoutType.Vertical)
                 Text(if (days.isEmpty()) "요일을 선택하지 않으면 한 번만 울립니다" else "매주 반복")
                 FlowRow(
-                    modifier = Modifier.padding(horizontal = 12.dp).fillMaxWidth(),
+                    modifier = Modifier
+                        .padding(horizontal = 12.dp)
+                        .fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
                 ) {
                     DayOfWeek.values().forEach { day ->
                         val selected = day in days
                         FilterChip(
                             selected = selected,
-                            onClick = { daysMask = (if (selected) days - day else days + day).toDaysMask() },
+                            onClick = {
+                                val nextMask = (if (selected) days - day else days + day).toDaysMask()
+                                onUpdateDraft { it.copy(daysMask = nextMask) }
+                            },
                             label = { Text(day.label) }
                         )
                     }
                 }
+
+                // Audio selection section
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "음원 선택",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    OutlinedCard(
+                        onClick = {
+                            onUpdateDraft { it.copy(hour = time.hour, minute = time.minute) }
+                            onOpenAudioPicker()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .semantics { contentDescription = "음원 선택 변경" }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = selectedAudioSummary,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (selectedAudioWarning != null) {
+                                    Text(
+                                        text = selectedAudioWarning,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "변경",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(
+                            onClick = {
+                                onUpdateDraft { it.copy(hour = time.hour, minute = time.minute) }
+                                onImportAudioForBell()
+                            },
+                            enabled = !isImportingAudio,
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .semantics { contentDescription = "종소리 편집에서 새 음원 가져오기" }
+                        ) {
+                            Text("새 음원 가져오기")
+                        }
+                    }
+                    if (audioErrorMessage != null) {
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.errorContainer
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(Modifier.padding(start = 12.dp, top = 8.dp, end = 12.dp, bottom = 4.dp)) {
+                                Text(
+                                    text = audioErrorMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    TextButton(onClick = onDismissAudioError) { Text("닫기") }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Individual volume control section
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "개별 음량",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = if (draft.volume <= MIN_BELL_VOLUME) "0% (무음)" else "${draft.volume}%",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (draft.volume <= MIN_BELL_VOLUME) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            }
+                        )
+                    }
+                    Slider(
+                        value = draft.volume.toFloat(),
+                        onValueChange = { raw ->
+                            val percent = raw.roundToInt().coerceIn(MIN_BELL_VOLUME, MAX_BELL_VOLUME)
+                            onUpdateDraft { it.copy(volume = percent) }
+                        },
+                        valueRange = MIN_BELL_VOLUME.toFloat()..MAX_BELL_VOLUME.toFloat(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .semantics {
+                                contentDescription = "종소리 개별 음량 슬라이더"
+                                stateDescription = if (draft.volume <= MIN_BELL_VOLUME) {
+                                    "0퍼센트, 무음"
+                                } else {
+                                    "${draft.volume}퍼센트"
+                                }
+                            }
+                    )
+                    if (draft.volume <= MIN_BELL_VOLUME) {
+                        Text(
+                            text = "무음(0%)으로 설정되어 예약 시각에 소리가 울리지 않습니다.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    Text(
+                        text = "시스템 기본 알람음과 사용자 지정 음원 모두에 적용되는 개별 종소리 음량입니다.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
                 ) {
-                    TextButton(onClick = onDismiss) { Text("취소") }
+                    TextButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                    ) { Text("취소") }
                     Button(
-                        enabled = name.isNotBlank(),
-                        onClick = { onSave(name, time.hour, time.minute, days) }
+                        enabled = draft.name.isNotBlank(),
+                        onClick = {
+                            onSave(
+                                draft.name,
+                                time.hour,
+                                time.minute,
+                                days,
+                                draft.audioAssetId,
+                                draft.volume
+                            )
+                        },
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                     ) { Text(if (isEditing) "저장" else "추가") }
                 }
             }

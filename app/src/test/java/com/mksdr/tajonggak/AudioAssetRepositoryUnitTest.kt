@@ -768,4 +768,77 @@ class AudioAssetRepositoryUnitTest {
             assertTrue("Expected update() to reject volume=$invalidVolume", updateRejected)
         }
     }
+
+    @Test
+    fun stagedImportSupportsPreviewCommitValidationRetryDiscardAndOrphanProtection() = runBlocking {
+        val payload = byteArrayOf(11, 22, 33, 44, 55)
+        probe.result = AudioProbeResult.Valid(durationMillis = 15_000L, mimeType = "audio/mpeg")
+
+        // 1. Stage import keeps temp file active without inserting into DB yet.
+        val staged = (repository.stageImport("  예비령  ") { ByteArrayInputStream(payload) }
+            as AudioAssetResult.Success).value
+        assertEquals("예비령", staged.suggestedName)
+        assertEquals(15_000L, staged.originalDurationMillis)
+        assertEquals(AudioClip(0L, 5_000L), staged.defaultClip)
+        assertTrue(staged.previewFile.exists())
+        assertTrue(audioAssetDao.getAll().isEmpty())
+
+        // Orphan cleanup skips active staged temp file while cleaning unrelated stale files.
+        val dir = File(tempDir, AUDIO_ASSETS_DIRECTORY)
+        val staleTemp = File(dir, "import_old.tmp").apply { writeBytes(byteArrayOf(1)) }
+        val cleanup = repository.cleanupOrphanFiles()
+        assertEquals(1, cleanup.deletedTempFiles)
+        assertEquals(1, cleanup.skippedActiveFiles)
+        assertFalse(staleTemp.exists())
+        assertTrue(staged.previewFile.exists())
+
+        // Validation errors on commit do NOT close or delete the staged temp file.
+        assertEquals(
+            AudioAssetResult.Failure(AudioAssetError.BlankName),
+            repository.commitStagedImport(staged, "   ", 0L, 5_000L)
+        )
+        assertEquals(
+            AudioAssetResult.Failure(AudioAssetError.ClipExceedsOriginalDuration),
+            repository.commitStagedImport(staged, "예비령", 12_000L, 5_000L)
+        )
+        assertTrue(staged.previewFile.exists())
+        assertFalse(staged.session.closed)
+
+        // Valid commit promotes temp -> final, persists edited clip, and releases active tracking.
+        val committed = (repository.commitStagedImport(staged, "1교시 예비령", 2_500L, 8_000L)
+            as AudioAssetResult.Success).value
+        assertEquals("1교시 예비령", committed.name)
+        assertEquals(2_500L, committed.startOffsetMillis)
+        assertEquals(8_000L, committed.playbackDurationMillis)
+        assertFalse(staged.previewFile.exists())
+        assertTrue(staged.session.closed)
+        assertTrue(fileStore.snapshotActiveFileNames().isEmpty())
+        val readable = repository.resolveReadableFile(committed) as AudioFileAvailability.Readable
+        assertArrayEquals(payload, readable.file.readBytes())
+
+        // 2. Discard staged import removes temp file immediately without touching DB.
+        val discarded = (repository.stageImport("   ") { ByteArrayInputStream(byteArrayOf(9, 8)) }
+            as AudioAssetResult.Success).value
+        assertEquals(DEFAULT_IMPORTED_AUDIO_NAME, discarded.suggestedName)
+        assertTrue(discarded.previewFile.exists())
+        repository.discardStagedImport(discarded)
+        assertFalse(discarded.previewFile.exists())
+        assertTrue(discarded.session.closed)
+        assertEquals(1, audioAssetDao.getAll().size)
+        assertTrue(fileStore.snapshotActiveFileNames().isEmpty())
+
+        // 3. DB insert failure during commit rolls back promoted final file cleanly.
+        val stagedForFailure = (repository.stageImport("실패 커밋") { ByteArrayInputStream(byteArrayOf(7, 7)) }
+            as AudioAssetResult.Success).value
+        audioAssetDao.failOnInsert = { RuntimeException("Simulated DB failure") }
+        assertEquals(
+            AudioAssetResult.Failure(AudioAssetError.DatabaseFailure),
+            repository.commitStagedImport(stagedForFailure, "실패 커밋", 0L, 5_000L)
+        )
+        audioAssetDao.failOnInsert = null
+        assertFalse(stagedForFailure.previewFile.exists())
+        assertTrue(stagedForFailure.session.closed)
+        assertEquals(1, fileStore.listStoredFiles().size)
+        assertTrue(fileStore.snapshotActiveFileNames().isEmpty())
+    }
 }

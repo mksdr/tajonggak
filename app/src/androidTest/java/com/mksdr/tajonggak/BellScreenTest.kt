@@ -346,5 +346,65 @@ class BellScreenTest {
             ),
             currentPermissionBlocked
         )
+
+        val currentWithCustomAudioAndMute = BellItemSaver.restore(
+            listOf(
+                13L,
+                "무음 커스텀",
+                10,
+                15,
+                setOf(DayOfWeek.WEDNESDAY).toDaysMask(),
+                true,
+                ScheduleFailureReason.NONE.storageCode,
+                77L,
+                0
+            )
+        )
+        assertEquals(
+            BellItem(
+                id = 13L,
+                name = "무음 커스텀",
+                hour = 10,
+                minute = 15,
+                selectedDays = setOf(DayOfWeek.WEDNESDAY),
+                isEnabled = true,
+                failureReason = ScheduleFailureReason.NONE,
+                audioAssetId = 77L,
+                volume = 0
+            ),
+            currentWithCustomAudioAndMute
+        )
+
+        val restoredDraft = BellEditorDraftSaver.restore(
+            listOf(5L, "1교시", 8, 40, setOf(DayOfWeek.MONDAY).toDaysMask(), 77L, 35)
+        )
+        assertEquals(
+            BellEditorDraft(
+                editingBellId = 5L,
+                name = "1교시",
+                hour = 8,
+                minute = 40,
+                daysMask = setOf(DayOfWeek.MONDAY).toDaysMask(),
+                audioAssetId = 77L,
+                volume = 35
+            ),
+            restoredDraft
+        )
+
+        val restoredDefaultDraft = BellEditorDraftSaver.restore(
+            listOf(-1L, "새 종", 9, 0, 0, -1L, 0)
+        )
+        assertEquals(
+            BellEditorDraft(
+                editingBellId = null,
+                name = "새 종",
+                hour = 9,
+                minute = 0,
+                daysMask = 0,
+                audioAssetId = null,
+                volume = 0
+            ),
+            restoredDefaultDraft
+        )
     }
 }
