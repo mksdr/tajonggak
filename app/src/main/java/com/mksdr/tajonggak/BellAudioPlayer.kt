@@ -18,8 +18,6 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-internal const val DEFAULT_PLAYBACK_DURATION_MILLIS = 5_000L
-
 internal data class BellPlaybackSpec(
     val durationMillis: Long = DEFAULT_PLAYBACK_DURATION_MILLIS
 )

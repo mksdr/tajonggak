@@ -47,7 +47,7 @@ class BellRepositoryTest {
     @Before
     fun open() {
         db = Room.databaseBuilder(context, BellDatabase::class.java, file)
-            .addMigrations(MIGRATION_1_2)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
             .build()
         repository = BellRepository(db.bells(), alarms) { now }
     }
@@ -1165,7 +1165,7 @@ class BellRepositoryTest {
             }
 
             val migratedDb = Room.databaseBuilder(context, BellDatabase::class.java, migrationFile)
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .build()
             try {
                 val migratedAlarms = TestAlarms()
@@ -1179,14 +1179,20 @@ class BellRepositoryTest {
                 assertEquals(ScheduleFailureReason.NONE, active.failureReason)
                 assertEquals(futureTrigger, active.triggerAtMillis)
                 assertNull(active.pendingTriggerAtMillis)
+                assertNull(active.audioAssetId)
+                assertEquals(DEFAULT_BELL_VOLUME, active.volume)
 
                 assertFalse(disabled.isEnabled)
                 assertEquals(ScheduleFailureReason.NONE, disabled.failureReason)
                 assertNull(disabled.pendingTriggerAtMillis)
+                assertNull(disabled.audioAssetId)
+                assertEquals(DEFAULT_BELL_VOLUME, disabled.volume)
 
                 assertFalse(legacyFailed.isEnabled)
                 assertEquals(ScheduleFailureReason.SCHEDULER_ERROR, legacyFailed.failureReason)
                 assertNull(legacyFailed.pendingTriggerAtMillis)
+                assertNull(legacyFailed.audioAssetId)
+                assertEquals(DEFAULT_BELL_VOLUME, legacyFailed.volume)
 
                 // Permission recovery after migration must arm only the active bell, never disabled or legacy failure.
                 assertTrue(migratedRepo.reconcile(rearmInDeliveryWindow = true).blockedIds.isEmpty())
@@ -1194,6 +1200,143 @@ class BellRepositoryTest {
                 assertFalse(checkNotNull(migratedDb.bells().find(2)).isEnabled)
                 assertFalse(checkNotNull(migratedDb.bells().find(3)).isEnabled)
                 assertEquals(mapOf((1L to 3L) to futureTrigger), migratedAlarms.active)
+            } finally {
+                migratedDb.close()
+            }
+        } finally {
+            context.deleteDatabase(migrationFile)
+        }
+    }
+
+    @Test
+    fun migration2To3PreservesAllBellStatesAndAddsAudioAssetSchema() = runBlocking {
+        val migrationFile = "migration-v2-v3-test-${UUID.randomUUID()}.db"
+        val dbFile = context.getDatabasePath(migrationFile)
+        val futureTrigger = now.plusHours(1).toInstant().toEpochMilli()
+        val pendingTrigger = now.plusHours(2).toInstant().toEpochMilli()
+        try {
+            dbFile.parentFile?.mkdirs()
+            SQLiteDatabase.openOrCreateDatabase(dbFile, null).use { sqlite ->
+                sqlite.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `bells` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `hour` INTEGER NOT NULL,
+                        `minute` INTEGER NOT NULL,
+                        `daysMask` INTEGER NOT NULL,
+                        `isEnabled` INTEGER NOT NULL,
+                        `triggerAtMillis` INTEGER,
+                        `revision` INTEGER NOT NULL,
+                        `failureReason` INTEGER NOT NULL,
+                        `pendingTriggerAtMillis` INTEGER
+                    )
+                    """.trimIndent()
+                )
+                sqlite.execSQL(
+                    "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)"
+                )
+                sqlite.execSQL(
+                    "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'aeb4364feeabc4d4930086495ac8f6f5')"
+                )
+                sqlite.execSQL(
+                    "INSERT INTO bells VALUES (1, '활성 종', 9, 0, 1, 1, $futureTrigger, 5, 0, NULL)"
+                )
+                sqlite.execSQL(
+                    "INSERT INTO bells VALUES (2, '직접 끈 종', 10, 15, 2, 0, NULL, 2, 0, NULL)"
+                )
+                sqlite.execSQL(
+                    "INSERT INTO bells VALUES (3, '권한 대기 종', 11, 30, 4, 0, NULL, 4, ${ScheduleFailureReason.PERMISSION_DENIED.storageCode}, $pendingTrigger)"
+                )
+                sqlite.execSQL(
+                    "INSERT INTO bells VALUES (4, '시스템 실패 종', 12, 45, 0, 0, NULL, 7, ${ScheduleFailureReason.SCHEDULER_ERROR.storageCode}, NULL)"
+                )
+                sqlite.version = 2
+            }
+
+            val migratedDb = Room.databaseBuilder(context, BellDatabase::class.java, migrationFile)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .build()
+            try {
+                val migratedAlarms = TestAlarms()
+                val migratedRepo = BellRepository(migratedDb.bells(), migratedAlarms) { now }
+
+                val active = checkNotNull(migratedDb.bells().find(1))
+                val disabled = checkNotNull(migratedDb.bells().find(2))
+                val permissionBlocked = checkNotNull(migratedDb.bells().find(3))
+                val schedulerFailed = checkNotNull(migratedDb.bells().find(4))
+
+                assertEquals("활성 종", active.name)
+                assertEquals(9, active.hour)
+                assertEquals(0, active.minute)
+                assertEquals(1, active.daysMask)
+                assertTrue(active.isEnabled)
+                assertEquals(futureTrigger, active.triggerAtMillis)
+                assertEquals(5L, active.revision)
+                assertEquals(ScheduleFailureReason.NONE, active.failureReason)
+                assertNull(active.pendingTriggerAtMillis)
+                assertNull(active.audioAssetId)
+                assertEquals(DEFAULT_BELL_VOLUME, active.volume)
+
+                assertEquals("직접 끈 종", disabled.name)
+                assertFalse(disabled.isEnabled)
+                assertNull(disabled.triggerAtMillis)
+                assertEquals(2L, disabled.revision)
+                assertEquals(ScheduleFailureReason.NONE, disabled.failureReason)
+                assertNull(disabled.pendingTriggerAtMillis)
+                assertNull(disabled.audioAssetId)
+                assertEquals(DEFAULT_BELL_VOLUME, disabled.volume)
+
+                assertEquals("권한 대기 종", permissionBlocked.name)
+                assertFalse(permissionBlocked.isEnabled)
+                assertNull(permissionBlocked.triggerAtMillis)
+                assertEquals(4L, permissionBlocked.revision)
+                assertEquals(ScheduleFailureReason.PERMISSION_DENIED, permissionBlocked.failureReason)
+                assertEquals(pendingTrigger, permissionBlocked.pendingTriggerAtMillis)
+                assertNull(permissionBlocked.audioAssetId)
+                assertEquals(DEFAULT_BELL_VOLUME, permissionBlocked.volume)
+
+                assertEquals("시스템 실패 종", schedulerFailed.name)
+                assertFalse(schedulerFailed.isEnabled)
+                assertNull(schedulerFailed.triggerAtMillis)
+                assertEquals(7L, schedulerFailed.revision)
+                assertEquals(ScheduleFailureReason.SCHEDULER_ERROR, schedulerFailed.failureReason)
+                assertNull(schedulerFailed.pendingTriggerAtMillis)
+                assertNull(schedulerFailed.audioAssetId)
+                assertEquals(DEFAULT_BELL_VOLUME, schedulerFailed.volume)
+
+                // Verify new audio_assets table and ForeignKey SET_NULL behavior on migrated database.
+                val assetId = migratedDb.audioAssets().insert(
+                    AudioAssetEntity(
+                        name = "마이그레이션 음원",
+                        storageKey = "asset_migrated_test.audio",
+                        mimeType = "audio/wav",
+                        originalDurationMillis = 10_000L,
+                        startOffsetMillis = 0L,
+                        playbackDurationMillis = 5_000L,
+                        fileSizeBytes = 1024L,
+                        createdAt = 1_000L,
+                        updatedAt = 1_000L
+                    )
+                )
+                migratedDb.bells().update(active.copy(audioAssetId = assetId, volume = 70))
+                assertEquals(assetId, checkNotNull(migratedDb.bells().find(1)).audioAssetId)
+                assertEquals(70, checkNotNull(migratedDb.bells().find(1)).volume)
+
+                migratedDb.audioAssets().deleteById(assetId)
+                assertNull(checkNotNull(migratedDb.bells().find(1)).audioAssetId)
+                assertEquals(70, checkNotNull(migratedDb.bells().find(1)).volume)
+
+                // Reconciliation after migration arms active and recovers permission-blocked only.
+                assertTrue(migratedRepo.reconcile(rearmInDeliveryWindow = true).blockedIds.isEmpty())
+                assertTrue(checkNotNull(migratedDb.bells().find(1)).isEnabled)
+                assertFalse(checkNotNull(migratedDb.bells().find(2)).isEnabled)
+                assertTrue(checkNotNull(migratedDb.bells().find(3)).isEnabled)
+                assertFalse(checkNotNull(migratedDb.bells().find(4)).isEnabled)
+                assertEquals(
+                    ScheduleFailureReason.SCHEDULER_ERROR,
+                    checkNotNull(migratedDb.bells().find(4)).failureReason
+                )
             } finally {
                 migratedDb.close()
             }
