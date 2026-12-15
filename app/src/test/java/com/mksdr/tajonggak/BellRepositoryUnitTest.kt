@@ -4,6 +4,7 @@ import android.os.Build
 import java.time.DayOfWeek
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -1166,17 +1167,6 @@ class BellRepositoryUnitTest {
                 revision = 2L
             )
         )
-        val corruptForRecalculate = dao.insert(
-            BellEntity(
-                name = "재계산 대상",
-                hour = 9,
-                minute = 0,
-                daysMask = 0,
-                isEnabled = true,
-                triggerAtMillis = null,
-                revision = 3L
-            )
-        )
         val corruptForFailDelivery = dao.insert(
             BellEntity(
                 name = "인계 실패 대상",
@@ -1197,10 +1187,8 @@ class BellRepositoryUnitTest {
         repository.failDelivery(corruptForFailDelivery, 4L)
         assertFalse(checkNotNull(dao.find(corruptForFailDelivery)).isEnabled)
 
-        // reconcile repairs active null-trigger rows when permission is available.
+        // reconcile repairs corruptForReconcile when permission is available.
         val expectedEight = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
-            .toInstant().toEpochMilli()
-        val expectedNine = ZonedDateTime.parse("2026-12-14T09:00:00+09:00[Asia/Seoul]")
             .toInstant().toEpochMilli()
         assertTrue(repository.reconcile().blockedIds.isEmpty())
         val repairedReconcile = checkNotNull(dao.find(corruptForReconcile))
@@ -1208,11 +1196,28 @@ class BellRepositoryUnitTest {
         assertEquals(expectedEight, repairedReconcile.triggerAtMillis)
         assertEquals(expectedEight, alarms.active[corruptForReconcile to repairedReconcile.revision])
 
+        // Insert corruptForRecalculate in isolation AFTER reconcile() and verify recalculateForTimeChange() repairs it.
+        val corruptForRecalculate = dao.insert(
+            BellEntity(
+                name = "재계산 대상",
+                hour = 9,
+                minute = 0,
+                daysMask = 0,
+                isEnabled = true,
+                triggerAtMillis = null,
+                revision = 3L
+            )
+        )
+        val expectedNine = ZonedDateTime.parse("2026-12-14T09:00:00+09:00[Asia/Seoul]")
+            .toInstant().toEpochMilli()
+        repository.recalculateForTimeChange()
         val repairedRecalc = checkNotNull(dao.find(corruptForRecalculate))
         assertTrue(repairedRecalc.isEnabled)
+        assertTrue(repairedRecalc.revision > 3L)
         assertEquals(expectedNine, repairedRecalc.triggerAtMillis)
+        assertEquals(expectedNine, alarms.active[corruptForRecalculate to repairedRecalc.revision])
 
-        // Also test corrupt null-trigger rows during reconcile & recalculate WITHOUT permission.
+        // Also test corrupt null-trigger rows during reconcile & recalculate WITHOUT permission in isolation.
         val noPermReconcile = dao.insert(
             BellEntity(
                 name = "권한없음 복구",
@@ -1222,17 +1227,6 @@ class BellRepositoryUnitTest {
                 isEnabled = true,
                 triggerAtMillis = null,
                 revision = 5L
-            )
-        )
-        val noPermRecalc = dao.insert(
-            BellEntity(
-                name = "권한없음 재계산",
-                hour = 12,
-                minute = 0,
-                daysMask = setOf(DayOfWeek.MONDAY).toDaysMask(),
-                isEnabled = true,
-                triggerAtMillis = null,
-                revision = 6L
             )
         )
         alarms.permission = false
@@ -1247,10 +1241,8 @@ class BellRepositoryUnitTest {
             checkNotNull(dao.find(noPermReconcile)).pendingTriggerAtMillis
         )
 
-        // Reset second row to corrupt enabled with null trigger and run recalculateForTimeChange without permission.
-        dao.update(
+        val noPermRecalc = dao.insert(
             BellEntity(
-                id = noPermRecalc,
                 name = "권한없음 재계산",
                 hour = 12,
                 minute = 0,
@@ -1299,21 +1291,48 @@ class BellRepositoryUnitTest {
         val delivery = BellDelivery(bell.id, initial.revision)
         now = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
 
-        val acquired = repository.beginHandoff(delivery) as HandoffStart.Acquired
-        // Duplicate handoff while starting is rejected.
-        assertEquals(HandoffStart.AlreadyInFlight, repository.beginHandoff(delivery))
+        // Launch competing reconcile, recalculateForTimeChange, duplicate beginHandoff, and failDelivery
+        // concurrently against an in-progress beginHandoff() using a deterministic barrier.
+        val enteredBeginHandoff = CompletableDeferred<Unit>()
+        val releaseBeginHandoff = CompletableDeferred<Unit>()
+        dao.onFind = { id ->
+            if (id == bell.id && enteredBeginHandoff.complete(Unit)) {
+                runBlocking { withTimeout(5_000) { releaseBeginHandoff.await() } }
+            }
+        }
+        val acquired: HandoffStart.Acquired
+        try {
+            val handoffDeferred = async { repository.beginHandoff(delivery) }
+            withTimeout(5_000) { enteredBeginHandoff.await() }
+
+            alarms.permission = false
+            now = ZonedDateTime.parse("2026-12-14T09:00:00+09:00[Asia/Seoul]")
+            val competingDuplicate = async { repository.beginHandoff(delivery) }
+            val competingReconcile = async { repository.reconcile() }
+            val competingRecalc = async { repository.recalculateForTimeChange() }
+            val competingFail = async { repository.failDelivery(bell.id, initial.revision) }
+
+            releaseBeginHandoff.complete(Unit)
+            acquired = withTimeout(5_000) { handoffDeferred.await() } as HandoffStart.Acquired
+            assertEquals(HandoffStart.AlreadyInFlight, withTimeout(5_000) { competingDuplicate.await() })
+            assertTrue(withTimeout(5_000) { competingReconcile.await() }.blockedIds.isEmpty())
+            withTimeout(5_000) { competingRecalc.await() }
+            withTimeout(5_000) { competingFail.await() }
+        } finally {
+            releaseBeginHandoff.complete(Unit)
+            dao.onFind = null
+        }
+        assertEquals(initial, dao.find(bell.id))
 
         repository.markHandoffDispatched(acquired.token)
-        // Duplicate handoff while dispatched is still rejected.
-        assertEquals(HandoffStart.AlreadyInFlight, repository.beginHandoff(delivery))
-
-        // Concurrent reconcile / permission revocation / recalculateForTimeChange / failDelivery
-        // during the handoff gap must NOT touch the protected delivery, even if wall clock shifts!
-        alarms.permission = false
-        now = ZonedDateTime.parse("2026-12-14T09:00:00+09:00[Asia/Seoul]")
-        assertTrue(repository.reconcile().blockedIds.isEmpty())
-        repository.recalculateForTimeChange()
-        repository.failDelivery(bell.id, initial.revision)
+        // Duplicate handoff and concurrent reconcile/recalculate while dispatched must still be guarded.
+        val dispatchedRace = listOf(
+            async { assertEquals(HandoffStart.AlreadyInFlight, repository.beginHandoff(delivery)) },
+            async { assertTrue(repository.reconcile().blockedIds.isEmpty()) },
+            async { repository.recalculateForTimeChange() },
+            async { repository.failDelivery(bell.id, initial.revision) }
+        )
+        withTimeout(5_000) { dispatchedRace.awaitAll() }
         assertEquals(initial, dao.find(bell.id))
 
         // Service adopts the handoff token seamlessly.
@@ -1345,6 +1364,35 @@ class BellRepositoryUnitTest {
         repository.failHandoff(failed.token, delivery)
         assertFalse(repository.hasProtectedDelivery(delivery))
         assertTrue(checkNotNull(dao.find(bell.id)).revision > initial.revision)
+    }
+
+    @Test
+    fun acquireServiceDeliveryNeverRemovesDifferentDeliverysPendingHandoffOnTokenCollision() = runBlocking {
+        val bellA = repository.add("재전달 A", 8, 0, setOf(DayOfWeek.MONDAY))
+        val bellB = repository.add("신규 인계 B", 8, 0, setOf(DayOfWeek.MONDAY))
+        val rowA = checkNotNull(dao.find(bellA.id))
+        val rowB = checkNotNull(dao.find(bellB.id))
+        val deliveryA = BellDelivery(bellA.id, rowA.revision)
+        val deliveryB = BellDelivery(bellB.id, rowB.revision)
+        now = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
+
+        // In the new process, delivery B receives token 1.
+        val handoffB = repository.beginHandoff(deliveryB) as HandoffStart.Acquired
+        repository.markHandoffDispatched(handoffB.token)
+
+        // A redelivered intent for delivery A arrives carrying colliding token 1 from the old process.
+        val leaseA = repository.acquireServiceDelivery(deliveryA, handoffToken = handoffB.token)
+        try {
+            // Delivery B's pending handoff protection MUST still be intact!
+            assertTrue(repository.hasProtectedDelivery(deliveryB))
+            alarms.permission = false
+            assertTrue(repository.reconcile().blockedIds.isEmpty())
+            assertEquals(rowB, dao.find(bellB.id))
+        } finally {
+            repository.releaseServiceDelivery(leaseA)
+            repository.cancelHandoff(handoffB.token)
+        }
+        assertEquals(0, repository.activeProtectedDeliveryCount())
     }
 
     @Test
@@ -1425,6 +1473,7 @@ class BellRepositoryUnitTest {
         private var nextId = 1L
         private val rows = LinkedHashMap<Long, BellEntity>()
         private val stream = MutableStateFlow<List<BellEntity>>(emptyList())
+        @Volatile var onFind: ((Long) -> Unit)? = null
 
         private fun publish() {
             stream.value = rows.values.sortedWith(compareBy({ it.hour }, { it.minute }, { it.id }))
@@ -1432,7 +1481,10 @@ class BellRepositoryUnitTest {
 
         override fun observeAll(): Flow<List<BellEntity>> = stream
 
-        override suspend fun find(id: Long): BellEntity? = synchronized(rows) { rows[id] }
+        override suspend fun find(id: Long): BellEntity? {
+            onFind?.invoke(id)
+            return synchronized(rows) { rows[id] }
+        }
 
         override suspend fun enabled(): List<BellEntity> =
             synchronized(rows) { rows.values.filter { it.isEnabled } }
@@ -1459,11 +1511,11 @@ class BellRepositoryUnitTest {
     }
 
     private class FakeAlarmScheduler : AlarmScheduler {
-        val active = mutableMapOf<Pair<Long, Long>, Long>()
-        var accept = true
-        var permission = true
-        var forcedResult: ScheduleResult? = null
-        var onSchedule: ((Long, Long) -> Unit)? = null
+        val active: MutableMap<Pair<Long, Long>, Long> = ConcurrentHashMap()
+        @Volatile var accept = true
+        @Volatile var permission = true
+        @Volatile var forcedResult: ScheduleResult? = null
+        @Volatile var onSchedule: ((Long, Long) -> Unit)? = null
 
         override fun canSchedule() = permission
 

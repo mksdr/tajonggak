@@ -256,7 +256,8 @@ internal class BellRepository(
     fun acquireServiceDelivery(delivery: BellDelivery, handoffToken: Long? = null): Long =
         synchronized(deliveryLock) {
             pruneExpiredHandoffsLocked(monotonicNowMillis())
-            if (handoffToken != null) {
+            val matchingHandoff = handoffToken?.let { pendingHandoffs[it] }
+            if (matchingHandoff != null && matchingHandoff.delivery == delivery) {
                 pendingHandoffs.remove(handoffToken)
             } else {
                 pendingHandoffs.entries.removeAll { (_, handoff) ->

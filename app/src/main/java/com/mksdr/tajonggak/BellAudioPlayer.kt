@@ -37,8 +37,8 @@ internal interface BellAudioPlayer {
      * [onReadyToStart] runs after preparation succeeds and immediately before audio output starts.
      * Returning `false` aborts playback cleanly without starting audio or falling back to other sources.
      *
-     * If [onReadyToStart] returns `true` and starting the primary source throws a playback error,
-     * [canStartFallback] is checked after preparing the fallback source.
+     * [canStartNow] is rechecked immediately before invoking `MediaPlayer.start()` on both the
+     * primary source (after [onReadyToStart]) and any fallback source.
      *
      * Implementations must stop and release underlying resources before returning or propagating
      * [CancellationException].
@@ -46,7 +46,7 @@ internal interface BellAudioPlayer {
     suspend fun play(
         spec: BellPlaybackSpec = BellPlaybackSpec(),
         onReadyToStart: suspend () -> Boolean,
-        canStartFallback: () -> Boolean = { true }
+        canStartNow: () -> Boolean = { true }
     ): BellAudioPlayResult
 }
 
@@ -120,10 +120,16 @@ internal class MediaPlayerBellAudioPlayer<K : Any, S : Any>(
     }
 ) : BellAudioPlayer {
 
+    private enum class StartAttempt {
+        STARTED,
+        SKIPPED,
+        FAILED
+    }
+
     override suspend fun play(
         spec: BellPlaybackSpec,
         onReadyToStart: suspend () -> Boolean,
-        canStartFallback: () -> Boolean
+        canStartNow: () -> Boolean
     ): BellAudioPlayResult = withContext(ioDispatcher) {
         var readyConfirmed = false
         for (sourceKey in sourceKeys) {
@@ -137,7 +143,16 @@ internal class MediaPlayerBellAudioPlayer<K : Any, S : Any>(
                 null
             } ?: continue
 
-            val guarded = GuardedPlayer(createPlayer())
+            val rawPlayer = try {
+                createPlayer()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                onLogWarning("오디오 재생기를 생성하지 못했습니다.", error)
+                null
+            } ?: continue
+
+            val guarded = GuardedPlayer(rawPlayer)
             val earlyEnd = CompletableDeferred<Unit>()
             val completionHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
                 if (cause != null) {
@@ -151,36 +166,39 @@ internal class MediaPlayerBellAudioPlayer<K : Any, S : Any>(
                 }
                 currentCoroutineContext().ensureActive()
 
-                val shouldStart = if (!readyConfirmed) {
+                if (!readyConfirmed) {
                     val allowed = onReadyToStart()
                     if (!allowed) {
                         return@withContext BellAudioPlayResult.SKIPPED_BEFORE_START
                     }
                     readyConfirmed = true
-                    true
-                } else {
-                    canStartFallback()
                 }
-                if (!shouldStart) {
+                if (!canStartNow()) {
                     return@withContext BellAudioPlayResult.SKIPPED_BEFORE_START
                 }
 
                 currentCoroutineContext().ensureActive()
-                val started = try {
-                    guarded.start()
+                val attempt = try {
+                    guarded.startIfAllowed(canStartNow)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
                     onLogWarning("오디오 재생을 시작하지 못했습니다.", error)
-                    false
+                    StartAttempt.FAILED
                 }
-                if (!started) {
-                    currentCoroutineContext().ensureActive()
-                    continue
+                when (attempt) {
+                    StartAttempt.STARTED -> {
+                        awaitPlayback(spec.durationMillis, earlyEnd)
+                        return@withContext BellAudioPlayResult.PLAYED
+                    }
+                    StartAttempt.SKIPPED -> {
+                        return@withContext BellAudioPlayResult.SKIPPED_BEFORE_START
+                    }
+                    StartAttempt.FAILED -> {
+                        currentCoroutineContext().ensureActive()
+                        continue
+                    }
                 }
-
-                awaitPlayback(spec.durationMillis, earlyEnd)
-                return@withContext BellAudioPlayResult.PLAYED
             } finally {
                 completionHandle.dispose()
                 guarded.release()
@@ -255,11 +273,12 @@ internal class MediaPlayerBellAudioPlayer<K : Any, S : Any>(
             true
         }
 
-        fun start(): Boolean = synchronized(lock) {
-            if (released) return false
+        fun startIfAllowed(canStartNow: () -> Boolean): StartAttempt = synchronized(lock) {
+            if (released) return StartAttempt.FAILED
+            if (!canStartNow()) return StartAttempt.SKIPPED
             player.start()
             started = true
-            true
+            StartAttempt.STARTED
         }
 
         fun release() = synchronized(lock) {

@@ -28,7 +28,7 @@ class BellPlaybackService : Service() {
         promoteToForeground(notification)
         val restarted = flags and (START_FLAG_REDELIVERY or START_FLAG_RETRY) != 0
         val delivery = intent?.deliveryFor(packageName)
-        val handoffToken = intent?.handoffTokenOrNull()
+        val handoffToken = if (restarted) null else intent?.handoffTokenOrNull()
         val hasWork = getOrCreateController().onStartCommand(
             startId = startId,
             delivery = delivery,
@@ -54,7 +54,8 @@ class BellPlaybackService : Service() {
             repository = (application as BellApplication).repository,
             audioPlayer = createAndroidBellAudioPlayer(applicationContext),
             scope = scope,
-            onIdle = { startId -> stopSelf(startId) }
+            onIdle = { startId -> stopSelf(startId) },
+            onDurableRecoveryNeeded = { BellDeliveryRecoveryJobService.enqueue(applicationContext) }
         ).also { controller = it }
     }
 

@@ -17,6 +17,7 @@ import java.time.DayOfWeek
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -1434,14 +1435,73 @@ class BellRepositoryTest {
         }
     }
 
+    @Test
+    fun deliveryRecoveryJobServiceSchedulesPastWindowRetiresStrandedAndRegistersInManifest() = runBlocking {
+        val jobService = BellDeliveryRecoveryJobService()
+        val finishCalls = CopyOnWriteArrayList<Boolean>()
+        try {
+            val strandedOnce = repository.add("미정리 1회", 8, 0, emptySet())
+            val strandedRepeat = repository.add("미정리 반복", 8, 0, setOf(DayOfWeek.MONDAY))
+            val inWindowOnce = repository.add("창 내 1회", 8, 1, emptySet())
+            val strandedOnceRev = checkNotNull(db.bells().find(strandedOnce.id)).revision
+            val strandedRepeatRev = checkNotNull(db.bells().find(strandedRepeat.id)).revision
+            val inWindowRev = checkNotNull(db.bells().find(inWindowOnce.id)).revision
+
+            // AlarmManager already fired all three and removed their one-shot alarms.
+            alarms.active.clear()
+            // Run recovery at 08:01:05: 08:00 bells are >= 60s elapsed; 08:01 bell is still within 60s.
+            now = ZonedDateTime.parse("2026-12-14T08:01:05+09:00[Asia/Seoul]")
+
+            assertTrue(jobService.startRecovery(repository) { finishCalls += it })
+            withTimeout(10_000) { jobService.awaitWork() }
+            reopen()
+
+            assertEquals(listOf(false), finishCalls.toList())
+            assertFalse(checkNotNull(db.bells().find(strandedOnce.id)).isEnabled)
+            val nextRepeat = checkNotNull(db.bells().find(strandedRepeat.id))
+            assertTrue(nextRepeat.isEnabled)
+            assertTrue(nextRepeat.revision > strandedRepeatRev)
+            // In-window bell is NOT re-armed by delivery recovery (rearmInDeliveryWindow = false).
+            assertFalse((inWindowOnce.id to inWindowRev) in alarms.active)
+            assertFalse((strandedOnce.id to strandedOnceRev) in alarms.active)
+            assertEquals(setOf(strandedRepeat.id to nextRepeat.revision), alarms.active.keys)
+
+            val expectedService = ComponentName(context, BellDeliveryRecoveryJobService::class.java)
+            val scheduled = mutableMapOf<Int, JobInfo>()
+            assertTrue(BellDeliveryRecoveryJobService.enqueue(context) { info ->
+                scheduled[info.id] = info
+                JobScheduler.RESULT_SUCCESS
+            })
+            val jobInfo = scheduled.getValue(DELIVERY_RECOVERY_JOB_ID)
+            assertEquals(expectedService, jobInfo.service)
+            assertTrue(jobInfo.isPersisted)
+            assertEquals(DELIVERY_WINDOW_MILLIS, jobInfo.minLatencyMillis)
+            assertEquals(DELIVERY_RECOVERY_DEADLINE_MILLIS, jobInfo.maxExecutionDelayMillis)
+
+            val scheduler = context.getSystemService(JobScheduler::class.java)!!
+            try {
+                scheduler.cancel(DELIVERY_RECOVERY_JOB_ID)
+                assertTrue(BellDeliveryRecoveryJobService.enqueue(context))
+            } finally {
+                scheduler.cancel(DELIVERY_RECOVERY_JOB_ID)
+            }
+
+            val serviceInfo = context.packageManager.getServiceInfo(expectedService, 0)
+            assertFalse(serviceInfo.exported)
+            assertEquals(JobService.PERMISSION_BIND, serviceInfo.permission)
+        } finally {
+            jobService.onDestroy()
+        }
+    }
+
     private class InterruptedRegistration : RuntimeException()
 
     private class TestAlarms : AlarmScheduler {
-        val active = mutableMapOf<Pair<Long, Long>, Long>()
-        var accept = true
-        var permission = true
-        var interruptRegistration = false
-        var onSchedule: ((Long, Long) -> Unit)? = null
+        val active: MutableMap<Pair<Long, Long>, Long> = ConcurrentHashMap()
+        @Volatile var accept = true
+        @Volatile var permission = true
+        @Volatile var interruptRegistration = false
+        @Volatile var onSchedule: ((Long, Long) -> Unit)? = null
 
         override fun canSchedule() = permission
 

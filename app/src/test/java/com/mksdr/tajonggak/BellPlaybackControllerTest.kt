@@ -50,7 +50,7 @@ class BellPlaybackControllerTest {
         private val onPlayCall: suspend (
             callIndex: Int,
             onReadyToStart: suspend () -> Boolean,
-            canStartFallback: () -> Boolean
+            canStartNow: () -> Boolean
         ) -> BellAudioPlayResult
     ) : BellAudioPlayer {
         private val counter = AtomicInteger(0)
@@ -60,13 +60,13 @@ class BellPlaybackControllerTest {
         override suspend fun play(
             spec: BellPlaybackSpec,
             onReadyToStart: suspend () -> Boolean,
-            canStartFallback: () -> Boolean
+            canStartNow: () -> Boolean
         ): BellAudioPlayResult {
             val active = activeInstances.incrementAndGet()
             maxConcurrentInstances.accumulateAndGet(active, ::maxOf)
             val index = counter.getAndIncrement()
             return try {
-                onPlayCall(index, onReadyToStart, canStartFallback)
+                onPlayCall(index, onReadyToStart, canStartNow)
             } finally {
                 activeInstances.decrementAndGet()
             }
@@ -77,7 +77,13 @@ class BellPlaybackControllerTest {
         audioPlayer: BellAudioPlayer,
         controllerScope: CoroutineScope = scope,
         idleIds: CopyOnWriteArrayList<Int> = CopyOnWriteArrayList(),
-        idleSignal: CompletableDeferred<Int>? = null
+        idleSignal: CompletableDeferred<Int>? = null,
+        retireDelivery: suspend (BellDelivery) -> Unit = { delivery ->
+            repository.retireSilently(delivery.id, delivery.revision)
+        },
+        retirementMaxAttempts: Int = 3,
+        retirementRetryDelayMillis: Long = 0L,
+        onDurableRecoveryNeeded: () -> Unit = {}
     ): BellPlaybackController = BellPlaybackController(
         repository = repository,
         audioPlayer = audioPlayer,
@@ -86,7 +92,11 @@ class BellPlaybackControllerTest {
             idleIds += startId
             idleSignal?.complete(startId)
         },
-        onLogError = { _, _ -> }
+        onLogError = { _, _ -> },
+        retireDelivery = retireDelivery,
+        retirementMaxAttempts = retirementMaxAttempts,
+        retirementRetryDelayMillis = retirementRetryDelayMillis,
+        onDurableRecoveryNeeded = onDurableRecoveryNeeded
     )
 
     private suspend fun addBellAt(
@@ -311,16 +321,10 @@ class BellPlaybackControllerTest {
         val events = CopyOnWriteArrayList<String>()
         val firstPlaying = CompletableDeferred<Unit>()
         val firstHold = CompletableDeferred<Unit>()
+        val cleanupEntered = CompletableDeferred<Unit>()
         val allowEarlierCleanupFinish = CompletableDeferred<Unit>()
         val laterStarted = CompletableDeferred<Unit>()
         val allDone = CompletableDeferred<Int>()
-
-        // Slow down repeating cleanup scheduling to prove it does NOT block later bell playback!
-        alarms.onSchedule = { id, _ ->
-            if (id == queuedEarlierRepeat.id) {
-                runBlocking { withTimeout(5_000) { allowEarlierCleanupFinish.await() } }
-            }
-        }
 
         val audio = ScriptedAudioPlayer { index, onReadyToStart, _ ->
             if (index == 0) {
@@ -342,7 +346,19 @@ class BellPlaybackControllerTest {
             }
         }
 
-        val controller = createController(audio, idleSignal = allDone)
+        // Delay queuedEarlierRepeat cleanup BEFORE entering repository.changes lock so we prove
+        // non-blocking asynchronous cleanup without deadlocking on the repository mutation mutex.
+        val controller = createController(
+            audio,
+            idleSignal = allDone,
+            retireDelivery = { delivery ->
+                if (delivery.id == queuedEarlierRepeat.id) {
+                    cleanupEntered.complete(Unit)
+                    withTimeout(5_000) { allowEarlierCleanupFinish.await() }
+                }
+                repository.retireSilently(delivery.id, delivery.revision)
+            }
+        )
         controller.onStartCommand(1, activeEarlier.delivery())
         withTimeout(5_000) { firstPlaying.await() }
         controller.onStartCommand(2, queuedEarlierOnce.delivery())
@@ -357,7 +373,8 @@ class BellPlaybackControllerTest {
         now = t1
         controller.onStartCommand(4, later.delivery())
 
-        // Later alarm MUST start even while queuedEarlierRepeat's silent consume is still blocked!
+        // Both cleanupEntered and laterStarted complete while queuedEarlierRepeat's cleanup is held!
+        withTimeout(5_000) { cleanupEntered.await() }
         withTimeout(5_000) { laterStarted.await() }
         // Service must NOT have gone idle yet because queuedEarlierRepeat cleanup is still pending!
         assertFalse(allDone.isCompleted)
@@ -960,5 +977,134 @@ class BellPlaybackControllerTest {
         // Queued bells were not consumed before destroy, so reconcile is free to handle them later.
         assertTrue(checkNotNull(dao.find(second.id)).isEnabled)
         assertTrue(checkNotNull(dao.find(third.id)).isEnabled)
+    }
+
+    @Test
+    fun silentRetirementRetriesTransientFailureAndEscalatesPersistentFailureBeforeReleasingLease() = runBlocking {
+        val t0 = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
+        val t1 = t0.plusSeconds(10)
+        val later = addBellAt("후속", t1, id = 1L)
+        val transientFailBell = addBellAt("일시 실패", t0, days = setOf(DayOfWeek.MONDAY), id = 2L)
+        val persistentFailBell = addBellAt("지속 실패", t0, days = setOf(DayOfWeek.MONDAY), id = 3L)
+        now = t1
+
+        // Establish watermark at t1 so t0 deliveries go through silent retirement.
+        val initDone = CompletableDeferred<Int>()
+        val initController = createController(
+            ScriptedAudioPlayer { _, onReadyToStart, _ ->
+                assertTrue(onReadyToStart())
+                BellAudioPlayResult.PLAYED
+            },
+            idleSignal = initDone
+        )
+        initController.onStartCommand(1, later.delivery())
+        assertEquals(1, withTimeout(5_000) { initDone.await() })
+
+        // Case 1: Transient DB error fails once, succeeds on retry while keeping delivery protected.
+        val transientAttempts = AtomicInteger(0)
+        val durableEscalations1 = AtomicInteger(0)
+        val transientDone = CompletableDeferred<Int>()
+        val controller1 = createController(
+            ScriptedAudioPlayer { _, _, _ -> error("Should not play older bell") },
+            idleSignal = transientDone,
+            retireDelivery = { delivery ->
+                assertTrue(repository.hasProtectedDelivery(delivery))
+                if (transientAttempts.incrementAndGet() == 1) {
+                    throw IllegalStateException("Transient SQLite busy")
+                }
+                repository.retireSilently(delivery.id, delivery.revision)
+            },
+            retirementMaxAttempts = 3,
+            retirementRetryDelayMillis = 0L,
+            onDurableRecoveryNeeded = { durableEscalations1.incrementAndGet() }
+        )
+        controller1.onStartCommand(1, transientFailBell.delivery())
+        assertEquals(1, withTimeout(5_000) { transientDone.await() })
+        assertEquals(2, transientAttempts.get())
+        assertEquals(0, durableEscalations1.get())
+        assertTrue(checkNotNull(dao.find(transientFailBell.id)).revision > transientFailBell.revision)
+        assertEquals(0, repository.activeProtectedDeliveryCount())
+
+        // Case 2: Persistent DB error exhausts retries and triggers durable recovery BEFORE releasing lease.
+        val persistentAttempts = AtomicInteger(0)
+        var protectedDuringEscalation = false
+        val durableEscalations2 = AtomicInteger(0)
+        val persistentDone = CompletableDeferred<Int>()
+        val controller2 = createController(
+            ScriptedAudioPlayer { _, _, _ -> error("Should not play older bell") },
+            idleSignal = persistentDone,
+            retireDelivery = { delivery ->
+                persistentAttempts.incrementAndGet()
+                assertTrue(repository.hasProtectedDelivery(delivery))
+                throw IllegalStateException("Persistent SQLite failure")
+            },
+            retirementMaxAttempts = 3,
+            retirementRetryDelayMillis = 0L,
+            onDurableRecoveryNeeded = {
+                protectedDuringEscalation = repository.hasProtectedDelivery(persistentFailBell.delivery())
+                durableEscalations2.incrementAndGet()
+            }
+        )
+        controller2.onStartCommand(1, persistentFailBell.delivery())
+        assertEquals(1, withTimeout(5_000) { persistentDone.await() })
+        assertEquals(3, persistentAttempts.get())
+        assertEquals(1, durableEscalations2.get())
+        assertTrue(protectedDuringEscalation)
+        assertEquals(0, repository.activeProtectedDeliveryCount())
+    }
+
+    @Test
+    fun windowCrossing60000DuringConsumeSkipsMediaPlayerStart() = runBlocking {
+        val trigger = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
+        val bell = addBellAt("커밋 중 만료", trigger, days = setOf(DayOfWeek.MONDAY), id = 1L)
+        now = trigger.plusNanos(59_995_000_000L) // 59,995ms (still valid when consume starts)
+
+        // Simulate slow AlarmManager.schedule() inside consumeForPlayback crossing 60,000ms.
+        alarms.onSchedule = { id, _ ->
+            if (id == bell.id) {
+                now = trigger.plusNanos(60_005_000_000L)
+            }
+        }
+
+        val startCalls = AtomicInteger(0)
+        val releaseCalls = AtomicInteger(0)
+        val realAudioPlayer = MediaPlayerBellAudioPlayer(
+            sourceKeys = listOf("ALARM"),
+            resolveSource = { "uri://$it" },
+            createPlayer = {
+                object : BellMediaPlayer<String> {
+                    private var onPrepared: (() -> Unit)? = null
+                    override fun configure(source: String, looping: Boolean) = Unit
+                    override fun setOnPreparedListener(listener: () -> Unit) {
+                        onPrepared = listener
+                    }
+                    override fun setOnErrorListener(listener: (Int, Int) -> Boolean) = Unit
+                    override fun setOnCompletionListener(listener: () -> Unit) = Unit
+                    override fun prepareAsync() {
+                        onPrepared?.invoke()
+                    }
+                    override fun start() {
+                        startCalls.incrementAndGet()
+                    }
+                    override fun stop() = Unit
+                    override fun release() {
+                        releaseCalls.incrementAndGet()
+                    }
+                }
+            },
+            ioDispatcher = Dispatchers.Unconfined,
+            awaitPlayback = { _, _ -> },
+            onLogWarning = { _, _ -> }
+        )
+
+        val done = CompletableDeferred<Int>()
+        val controller = createController(realAudioPlayer, idleSignal = done)
+        controller.onStartCommand(1, bell.delivery())
+        assertEquals(1, withTimeout(5_000) { done.await() })
+
+        assertEquals(0, startCalls.get())
+        assertEquals(1, releaseCalls.get())
+        val advanced = checkNotNull(dao.find(bell.id))
+        assertTrue(advanced.revision > bell.revision)
     }
 }

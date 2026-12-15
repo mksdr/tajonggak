@@ -346,7 +346,7 @@ class BellAudioPlayerTest {
                 readyCalls += 1
                 true
             },
-            canStartFallback = {
+            canStartNow = {
                 fallbackChecks += 1
                 true
             }
@@ -354,16 +354,18 @@ class BellAudioPlayerTest {
 
         assertEquals(BellAudioPlayResult.PLAYED, result)
         assertEquals(1, readyCalls)
-        assertEquals(1, fallbackChecks)
+        // Checked before primary start() (twice: pre-check + inside lock) and before fallback start().
+        assertTrue(fallbackChecks >= 2)
         assertEquals(2, created.size)
         assertEquals(1, created[0].releaseCount.get())
         assertEquals(1, created[1].startCount.get())
         assertEquals(1, created[1].stopCount.get())
         assertEquals(1, created[1].releaseCount.get())
 
-        // If canStartFallback returns false (e.g. 60s window expired while preparing fallback), skip start.
+        // If canStartNow becomes false after primary start fails (e.g. 60s window expired while preparing fallback), skip fallback start.
         val expiredCreated = CopyOnWriteArrayList<FakeMediaPlayer>()
         var expiredAttempt = 0
+        var allowStart = true
         val expiredFallbackPlayer = MediaPlayerBellAudioPlayer(
             sourceKeys = listOf("ALARM", "RINGTONE"),
             resolveSource = { key -> "uri://$key" },
@@ -371,7 +373,10 @@ class BellAudioPlayerTest {
                 val current = expiredAttempt++
                 FakeMediaPlayer(
                     onStart = {
-                        if (current == 0) throw IllegalStateException("AudioTrack failed")
+                        if (current == 0) {
+                            allowStart = false
+                            throw IllegalStateException("AudioTrack failed")
+                        }
                     }
                 ).also { expiredCreated += it }
             },
@@ -382,12 +387,74 @@ class BellAudioPlayerTest {
 
         val skippedResult = expiredFallbackPlayer.play(
             onReadyToStart = { true },
-            canStartFallback = { false }
+            canStartNow = { allowStart }
         )
         assertEquals(BellAudioPlayResult.SKIPPED_BEFORE_START, skippedResult)
         assertEquals(2, expiredCreated.size)
         assertEquals(0, expiredCreated[1].startCount.get())
         assertEquals(1, expiredCreated[1].releaseCount.get())
+    }
+
+    @Test
+    fun createPlayerFailureFallsBackToRingtoneAndAllFailuresReturnUnavailable() = runBlocking {
+        val created = CopyOnWriteArrayList<FakeMediaPlayer>()
+        var attempts = 0
+        val fallbackPlayer = MediaPlayerBellAudioPlayer(
+            sourceKeys = listOf("ALARM", "RINGTONE"),
+            resolveSource = { key -> "uri://$key" },
+            createPlayer = {
+                if (attempts++ == 0) throw RuntimeException("Primary MediaPlayer init failed")
+                FakeMediaPlayer().also { created += it }
+            },
+            ioDispatcher = Dispatchers.Unconfined,
+            awaitPlayback = { _, _ -> },
+            onLogWarning = { _, _ -> }
+        )
+
+        assertEquals(BellAudioPlayResult.PLAYED, fallbackPlayer.play(onReadyToStart = { true }))
+        assertEquals(1, created.size)
+        assertEquals("uri://RINGTONE", created.single().configuredSource)
+        assertEquals(1, created.single().startCount.get())
+        assertEquals(1, created.single().releaseCount.get())
+
+        val allFailPlayer = MediaPlayerBellAudioPlayer<String, String>(
+            sourceKeys = listOf("ALARM", "RINGTONE"),
+            resolveSource = { key -> "uri://$key" },
+            createPlayer = { throw RuntimeException("Media server unavailable") },
+            ioDispatcher = Dispatchers.Unconfined,
+            awaitPlayback = { _, _ -> },
+            onLogWarning = { _, _ -> }
+        )
+        assertEquals(BellAudioPlayResult.UNAVAILABLE, allFailPlayer.play(onReadyToStart = { true }))
+    }
+
+    @Test
+    fun primaryStartAbortsWhenCanStartNowBecomesFalseDuringOnReadyToStart() = runBlocking {
+        val created = CopyOnWriteArrayList<FakeMediaPlayer>()
+        var withinWindow = true
+        val player = MediaPlayerBellAudioPlayer(
+            sourceKeys = listOf("ALARM", "RINGTONE"),
+            resolveSource = { key -> "uri://$key" },
+            createPlayer = { FakeMediaPlayer().also { created += it } },
+            ioDispatcher = Dispatchers.Unconfined,
+            awaitPlayback = { _, _ -> },
+            onLogWarning = { _, _ -> }
+        )
+
+        val result = player.play(
+            onReadyToStart = {
+                // Simulate slow Room/AlarmManager commit crossing the 60s boundary before start().
+                withinWindow = false
+                true
+            },
+            canStartNow = { withinWindow }
+        )
+
+        assertEquals(BellAudioPlayResult.SKIPPED_BEFORE_START, result)
+        assertEquals(1, created.size)
+        assertEquals(0, created.single().startCount.get())
+        assertEquals(0, created.single().stopCount.get())
+        assertEquals(1, created.single().releaseCount.get())
     }
 
     @Test

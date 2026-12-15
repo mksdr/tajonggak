@@ -1,5 +1,6 @@
 package com.mksdr.tajonggak
 
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -50,11 +51,11 @@ internal class InMemoryBellDao : BellDao {
 }
 
 internal class FakeBellAlarmScheduler : AlarmScheduler {
-    val active = mutableMapOf<Pair<Long, Long>, Long>()
-    var accept = true
-    var permission = true
-    var forcedResult: ScheduleResult? = null
-    var onSchedule: ((Long, Long) -> Unit)? = null
+    val active: MutableMap<Pair<Long, Long>, Long> = ConcurrentHashMap()
+    @Volatile var accept = true
+    @Volatile var permission = true
+    @Volatile var forcedResult: ScheduleResult? = null
+    @Volatile var onSchedule: ((Long, Long) -> Unit)? = null
 
     override fun canSchedule() = permission
 

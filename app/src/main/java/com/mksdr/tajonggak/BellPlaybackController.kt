@@ -5,6 +5,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 internal class BellPlaybackController(
@@ -15,7 +16,13 @@ internal class BellPlaybackController(
     private val onIdle: (latestStartId: Int) -> Unit,
     private val onLogError: (String, Throwable) -> Unit = { message, error ->
         Log.e("BellPlaybackService", message, error)
-    }
+    },
+    private val retireDelivery: suspend (BellDelivery) -> Unit = { delivery ->
+        repository.retireSilently(delivery.id, delivery.revision)
+    },
+    private val retirementMaxAttempts: Int = 3,
+    private val retirementRetryDelayMillis: Long = 250L,
+    private val onDurableRecoveryNeeded: () -> Unit = {}
 ) {
     private class PreemptedCancellationException :
         CancellationException("Preempted by a later scheduled bell")
@@ -73,9 +80,6 @@ internal class BellPlaybackController(
         }
 
         if (delivery == null) {
-            if (handoffToken != null) {
-                repository.cancelHandoff(handoffToken)
-            }
             var stopId: Int? = null
             val hasWork: Boolean
             synchronized(stateLock) {
@@ -88,7 +92,9 @@ internal class BellPlaybackController(
             return hasWork
         }
 
-        val leaseId = repository.acquireServiceDelivery(delivery, handoffToken)
+        // Ignore carried handoff tokens on redelivered intents from a previous process/lifecycle.
+        val effectiveToken = if (restarted) null else handoffToken
+        val leaseId = repository.acquireServiceDelivery(delivery, effectiveToken)
         var duplicateOrDestroyed = false
         var stopId: Int? = null
         synchronized(stateLock) {
@@ -167,7 +173,7 @@ internal class BellPlaybackController(
             val drainedForSilentConsume = mutableListOf<BellDelivery>()
             var watermarkToRecord: Long? = null
             try {
-                val inspection = repository.evaluateDelivery(delivery.id, delivery.revision)
+                val inspection = evaluateWithRetry(delivery)
                 if (inspection is DeliveryInspection.Playable) {
                     val trigger = inspection.triggerAtMillis
                     val currentTime = repository.currentTimeMillis()
@@ -337,7 +343,7 @@ internal class BellPlaybackController(
                     active.handledInDb = true
                     outcome == ConsumeOutcome.PLAYABLE && !active.preempted
                 },
-                canStartFallback = {
+                canStartNow = {
                     !active.preempted &&
                         repository.isWithinPlaybackWindow(active.triggerAtMillis)
                 }
@@ -350,14 +356,56 @@ internal class BellPlaybackController(
         }
 
         if (result == BellAudioPlayResult.UNAVAILABLE && !active.handledInDb && !active.preempted) {
-            try {
-                repository.retireSilently(active.delivery.id, active.delivery.revision)
+            if (retireWithRetry(active.delivery)) {
                 active.handledInDb = true
+            }
+        }
+    }
+
+    private suspend fun evaluateWithRetry(delivery: BellDelivery): DeliveryInspection? {
+        val attempts = retirementMaxAttempts.coerceAtLeast(1)
+        repeat(attempts) { attempt ->
+            try {
+                return repository.evaluateDelivery(delivery.id, delivery.revision)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                onLogError("오디오 불가 회차를 정리하지 못했습니다.", error)
+                onLogError("종소리를 검증하지 못했습니다.", error)
+                if (attempt + 1 < attempts && retirementRetryDelayMillis > 0L) {
+                    delay(retirementRetryDelayMillis)
+                }
             }
+        }
+        escalateDurableRecovery()
+        return null
+    }
+
+    private suspend fun retireWithRetry(delivery: BellDelivery): Boolean {
+        val attempts = retirementMaxAttempts.coerceAtLeast(1)
+        repeat(attempts) { attempt ->
+            try {
+                retireDelivery(delivery)
+                return true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                onLogError("종소리 회차를 정리하지 못했습니다.", error)
+                if (attempt + 1 < attempts && retirementRetryDelayMillis > 0L) {
+                    delay(retirementRetryDelayMillis)
+                }
+            }
+        }
+        escalateDurableRecovery()
+        return false
+    }
+
+    private fun escalateDurableRecovery() {
+        try {
+            onDurableRecoveryNeeded()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            onLogError("영속 회차 복구 작업을 등록하지 못했습니다.", error)
         }
     }
 
@@ -375,11 +423,9 @@ internal class BellPlaybackController(
 
         scope.launch {
             try {
-                repository.retireSilently(delivery.id, delivery.revision)
+                retireWithRetry(delivery)
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (error: Exception) {
-                onLogError("종소리 회차를 정리하지 못했습니다.", error)
             } finally {
                 var stopId: Int? = null
                 var leaseToRelease: Long? = null
