@@ -20,7 +20,9 @@ data class BellItem(
     val minute: Int,
     val selectedDays: Set<DayOfWeek>,
     val isEnabled: Boolean,
-    val failureReason: ScheduleFailureReason = ScheduleFailureReason.NONE
+    val failureReason: ScheduleFailureReason = ScheduleFailureReason.NONE,
+    val audioAssetId: Long? = null,
+    val volume: Int = DEFAULT_BELL_VOLUME
 ) {
     val scheduleFailed: Boolean
         get() = failureReason != ScheduleFailureReason.NONE

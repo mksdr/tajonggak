@@ -20,6 +20,15 @@ internal interface BellDao {
     @Query("SELECT * FROM bells WHERE isEnabled = 1 OR failureReason = :reason")
     suspend fun activeOrFailedWith(reason: ScheduleFailureReason): List<BellEntity>
 
+    @Query("SELECT * FROM bells WHERE audioAssetId = :audioAssetId ORDER BY hour, minute, id")
+    suspend fun findByAudioAssetId(audioAssetId: Long): List<BellEntity>
+
+    @Query("SELECT COUNT(*) FROM bells WHERE audioAssetId = :audioAssetId")
+    suspend fun countByAudioAssetId(audioAssetId: Long): Int
+
+    @Query("UPDATE bells SET audioAssetId = NULL WHERE audioAssetId = :audioAssetId")
+    suspend fun clearAudioAssetReference(audioAssetId: Long): Int
+
     @Insert
     suspend fun insert(bell: BellEntity): Long
 

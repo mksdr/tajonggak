@@ -50,6 +50,7 @@ internal class BellRepository(
     private val dao: BellDao,
     private val alarms: AlarmScheduler,
     private val monotonicNowMillis: () -> Long,
+    private val changes: Mutex = Mutex(),
     private val now: () -> ZonedDateTime
 ) {
     constructor(
@@ -60,6 +61,7 @@ internal class BellRepository(
         dao = dao,
         alarms = alarms,
         monotonicNowMillis = { System.nanoTime() / 1_000_000L },
+        changes = Mutex(),
         now = now
     )
     private enum class HandoffState {
@@ -77,7 +79,6 @@ internal class BellRepository(
     val bells: Flow<List<BellItem>> = dao.observeAll()
         .map { rows -> rows.map { it.toItem() } }
         .distinctUntilChanged()
-    private val changes = Mutex()
 
     // In-memory only (cleared on process restart). Guards active Receiver->Service handoffs,
     // service-owned delivery leases, and the latest handled trigger watermark.
@@ -155,12 +156,27 @@ internal class BellRepository(
         serviceLeases.size + pendingHandoffs.size
     }
 
-    suspend fun add(name: String, hour: Int, minute: Int, days: Set<DayOfWeek>): BellItem = change {
-        val bell = BellEntity(
-            name = name.trim(), hour = hour, minute = minute, daysMask = days.toDaysMask()
-        )
-        val id = dao.insert(bell)
-        register(bell.copy(id = id)).toItem()
+    suspend fun add(
+        name: String,
+        hour: Int,
+        minute: Int,
+        days: Set<DayOfWeek>,
+        audioAssetId: Long? = null,
+        volume: Int = DEFAULT_BELL_VOLUME
+    ): BellItem {
+        requireValidBellVolume(volume)
+        return change {
+            val bell = BellEntity(
+                name = name.trim(),
+                hour = hour,
+                minute = minute,
+                daysMask = days.toDaysMask(),
+                audioAssetId = audioAssetId,
+                volume = volume
+            )
+            val id = dao.insert(bell)
+            register(bell.copy(id = id)).toItem()
+        }
     }
 
     suspend fun update(
@@ -171,10 +187,59 @@ internal class BellRepository(
         days: Set<DayOfWeek>
     ): BellUpdate? = change {
         val current = dao.find(id) ?: return@change null
-        val edited = current.copy(
-            name = name.trim(), hour = hour, minute = minute, daysMask = days.toDaysMask()
+        updateLocked(
+            current = current,
+            name = name,
+            hour = hour,
+            minute = minute,
+            days = days,
+            audioAssetId = current.audioAssetId,
+            volume = current.volume
         )
-        when {
+    }
+
+    suspend fun update(
+        id: Long,
+        name: String,
+        hour: Int,
+        minute: Int,
+        days: Set<DayOfWeek>,
+        audioAssetId: Long?,
+        volume: Int = DEFAULT_BELL_VOLUME
+    ): BellUpdate? {
+        requireValidBellVolume(volume)
+        return change {
+            val current = dao.find(id) ?: return@change null
+            updateLocked(
+                current = current,
+                name = name,
+                hour = hour,
+                minute = minute,
+                days = days,
+                audioAssetId = audioAssetId,
+                volume = volume
+            )
+        }
+    }
+
+    private suspend fun updateLocked(
+        current: BellEntity,
+        name: String,
+        hour: Int,
+        minute: Int,
+        days: Set<DayOfWeek>,
+        audioAssetId: Long?,
+        volume: Int
+    ): BellUpdate {
+        val edited = current.copy(
+            name = name.trim(),
+            hour = hour,
+            minute = minute,
+            daysMask = days.toDaysMask(),
+            audioAssetId = audioAssetId,
+            volume = volume
+        )
+        return when {
             edited.isEnabled -> BellUpdate(register(edited).toItem(), rescheduled = true)
             edited.failureReason == ScheduleFailureReason.PERMISSION_DENIED -> {
                 val pendingTrigger = edited.toItem().nextTrigger(now()).toInstant().toEpochMilli()

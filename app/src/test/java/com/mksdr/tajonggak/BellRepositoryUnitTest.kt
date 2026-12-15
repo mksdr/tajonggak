@@ -1520,6 +1520,28 @@ class BellRepositoryUnitTest {
         override suspend fun activeOrFailedWith(reason: ScheduleFailureReason): List<BellEntity> =
             synchronized(rows) { rows.values.filter { it.isEnabled || it.failureReason == reason } }
 
+        override suspend fun findByAudioAssetId(audioAssetId: Long): List<BellEntity> =
+            synchronized(rows) {
+                rows.values
+                    .filter { it.audioAssetId == audioAssetId }
+                    .sortedWith(compareBy({ it.hour }, { it.minute }, { it.id }))
+            }
+
+        override suspend fun countByAudioAssetId(audioAssetId: Long): Int =
+            synchronized(rows) { rows.values.count { it.audioAssetId == audioAssetId } }
+
+        override suspend fun clearAudioAssetReference(audioAssetId: Long): Int = synchronized(rows) {
+            var cleared = 0
+            for ((id, bell) in rows.entries.toList()) {
+                if (bell.audioAssetId == audioAssetId) {
+                    rows[id] = bell.copy(audioAssetId = null)
+                    cleared += 1
+                }
+            }
+            if (cleared > 0) publish()
+            cleared
+        }
+
         override suspend fun insert(bell: BellEntity): Long = synchronized(rows) {
             val id = if (bell.id == 0L) nextId++ else bell.id
             rows[id] = bell.copy(id = id)
