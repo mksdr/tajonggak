@@ -11,6 +11,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 internal const val BELL_RECEIVED_AT_MILLIS = "com.mksdr.tajonggak.extra.BELL_RECEIVED_AT_MILLIS"
+internal const val BELL_HANDOFF_TOKEN = "com.mksdr.tajonggak.extra.BELL_HANDOFF_TOKEN"
 
 internal data class BellDelivery(val id: Long, val revision: Long)
 
@@ -23,6 +24,10 @@ internal fun Intent.deliveryFor(packageName: String): BellDelivery? {
     val revision = parts[1].toLongOrNull() ?: return null
     return BellDelivery(id, revision)
 }
+
+internal fun Intent.handoffTokenOrNull(): Long? =
+    if (hasExtra(BELL_HANDOFF_TOKEN)) getLongExtra(BELL_HANDOFF_TOKEN, -1L).takeIf { it > 0L }
+    else null
 
 class BellReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -46,29 +51,54 @@ class BellReceiver : BroadcastReceiver() {
         context: Context,
         intent: Intent,
         repository: BellRepository,
-        receivedAtMillis: Long
+        receivedAtMillis: Long,
+        retryDelayMillis: Long = 500L
     ) {
-        val (id, revision) = intent.deliveryFor(context.packageName) ?: return
+        val delivery = intent.deliveryFor(context.packageName) ?: return
+        val token = when (val start = repository.beginHandoff(delivery)) {
+            HandoffStart.NotCurrent, HandoffStart.AlreadyInFlight -> return
+            is HandoffStart.Acquired -> start.token
+        }
         val request = Intent(context, BellPlaybackService::class.java)
             .setData(intent.data)
             .putExtra(BELL_RECEIVED_AT_MILLIS, receivedAtMillis)
-        // An alarm broadcast is one-shot. Retry a transient rejection once while goAsync is active.
-        repeat(2) { attempt ->
-            if (!repository.isCurrent(id, revision)) return
-            try {
-                checkNotNull(context.startForegroundService(request))
-                return
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: IllegalStateException) {
-                if (attempt == 1) {
-                    repository.failDelivery(id, revision)
+            .putExtra(BELL_HANDOFF_TOKEN, token)
+        var settled = false
+        try {
+            // An alarm broadcast is one-shot. Retry a transient rejection once while goAsync is active.
+            repeat(2) { attempt ->
+                if (attempt > 0 && !repository.isCurrent(delivery.id, delivery.revision)) {
+                    repository.cancelHandoff(token)
+                    settled = true
+                    return
+                }
+                try {
+                    checkNotNull(context.startForegroundService(request))
+                    repository.markHandoffDispatched(token)
+                    settled = true
+                    return
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: IllegalStateException) {
+                    if (attempt == 1) {
+                        repository.failHandoff(token, delivery)
+                        settled = true
+                        throw error
+                    }
+                    if (retryDelayMillis > 0L) delay(retryDelayMillis)
+                } catch (error: SecurityException) {
+                    repository.failHandoff(token, delivery)
+                    settled = true
+                    throw error
+                } catch (error: RuntimeException) {
+                    repository.failHandoff(token, delivery)
+                    settled = true
                     throw error
                 }
-                delay(500)
-            } catch (error: SecurityException) {
-                repository.failDelivery(id, revision)
-                throw error
+            }
+        } finally {
+            if (!settled) {
+                repository.cancelHandoff(token)
             }
         }
     }

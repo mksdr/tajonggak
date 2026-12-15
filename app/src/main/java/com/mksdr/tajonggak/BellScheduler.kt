@@ -31,16 +31,30 @@ internal interface AlarmScheduler {
     fun cancel(id: Long, revision: Long)
 }
 
-internal class BellScheduler(
-    private val context: Context,
-    private val sdkInt: Int = Build.VERSION.SDK_INT
-) : AlarmScheduler {
+internal interface AlarmOperationHandle {
+    fun cancel()
+}
+
+internal interface AlarmManagerGateway {
+    fun canScheduleExactAlarms(): Boolean
+    fun createOperation(id: Long, revision: Long): AlarmOperationHandle?
+    fun findOperation(id: Long, revision: Long): AlarmOperationHandle?
+    fun setAlarmClock(triggerAtMillis: Long, operation: AlarmOperationHandle)
+    fun cancelAlarm(operation: AlarmOperationHandle)
+}
+
+private class AndroidAlarmOperationHandle(val pendingIntent: PendingIntent) : AlarmOperationHandle {
+    override fun cancel() {
+        pendingIntent.cancel()
+    }
+}
+
+private class AndroidAlarmManagerGateway(private val context: Context) : AlarmManagerGateway {
     private val alarms = context.getSystemService(AlarmManager::class.java)!!
 
-    // canScheduleExactAlarms() only invokes the lambda when sdkInt >= Build.VERSION_CODES.S.
+    // BellScheduler.canSchedule() only invokes this when sdkInt >= Build.VERSION_CODES.S.
     @SuppressLint("NewApi")
-    override fun canSchedule(): Boolean =
-        canScheduleExactAlarms(sdkInt) { alarms.canScheduleExactAlarms() }
+    override fun canScheduleExactAlarms(): Boolean = alarms.canScheduleExactAlarms()
 
     // A distinct identity prevents an already dispatched intent from adopting a new revision.
     private fun operation(id: Long, revision: Long, flags: Int): PendingIntent? {
@@ -65,34 +79,82 @@ internal class BellScheduler(
         )
     }
 
+    override fun createOperation(id: Long, revision: Long): AlarmOperationHandle? =
+        operation(id, revision, 0)?.let(::AndroidAlarmOperationHandle)
+
+    override fun findOperation(id: Long, revision: Long): AlarmOperationHandle? =
+        operation(id, revision, PendingIntent.FLAG_NO_CREATE)?.let(::AndroidAlarmOperationHandle)
+
+    override fun setAlarmClock(triggerAtMillis: Long, operation: AlarmOperationHandle) {
+        val handle = operation as AndroidAlarmOperationHandle
+        val info = AlarmManager.AlarmClockInfo(triggerAtMillis, showIntent())
+        alarms.setAlarmClock(info, handle.pendingIntent)
+    }
+
+    override fun cancelAlarm(operation: AlarmOperationHandle) {
+        val handle = operation as AndroidAlarmOperationHandle
+        alarms.cancel(handle.pendingIntent)
+    }
+}
+
+internal class BellScheduler internal constructor(
+    private val gateway: AlarmManagerGateway,
+    private val sdkInt: Int = Build.VERSION.SDK_INT,
+    private val logWarning: (String, Throwable) -> Unit = { message, error ->
+        Log.w("BellScheduler", message, error)
+    }
+) : AlarmScheduler {
+    constructor(
+        context: Context,
+        sdkInt: Int = Build.VERSION.SDK_INT
+    ) : this(AndroidAlarmManagerGateway(context), sdkInt)
+
+    override fun canSchedule(): Boolean =
+        canScheduleExactAlarms(sdkInt) { gateway.canScheduleExactAlarms() }
+
     override fun schedule(id: Long, revision: Long, triggerAtMillis: Long): ScheduleResult {
-        if (!canSchedule()) return ScheduleResult.PERMISSION_DENIED
         return try {
-            val alarm = checkNotNull(operation(id, revision, 0))
+            if (!canSchedule()) return ScheduleResult.PERMISSION_DENIED
+            val alarm = checkNotNull(gateway.createOperation(id, revision))
             // Alarm clocks avoid Doze's 9-minute idle throttling that would exceed the 60s window.
-            val info = AlarmManager.AlarmClockInfo(triggerAtMillis, showIntent())
-            alarms.setAlarmClock(info, alarm)
+            gateway.setAlarmClock(triggerAtMillis, alarm)
             ScheduleResult.SCHEDULED
         } catch (error: SecurityException) {
-            Log.w("BellScheduler", "정확한 알람 권한이 없어 종소리를 예약하지 못했습니다.", error)
+            logWarning("정확한 알람 권한이 없어 종소리를 예약하지 못했습니다.", error)
             cancel(id, revision)
-            ScheduleResult.PERMISSION_DENIED
+            if (sdkInt >= Build.VERSION_CODES.S) ScheduleResult.PERMISSION_DENIED
+            else ScheduleResult.FAILED
         } catch (error: RuntimeException) {
             // Permission can change during registration. The system also limits pending alarms.
-            Log.w("BellScheduler", "종소리를 예약하지 못했습니다.", error)
+            logWarning("종소리를 예약하지 못했습니다.", error)
             cancel(id, revision)
-            if (!canSchedule()) ScheduleResult.PERMISSION_DENIED else ScheduleResult.FAILED
+            val hasPermission = try {
+                canSchedule()
+            } catch (_: RuntimeException) {
+                true
+            }
+            if (!hasPermission) ScheduleResult.PERMISSION_DENIED else ScheduleResult.FAILED
         }
     }
 
     override fun cancel(id: Long, revision: Long) {
+        val alarm = try {
+            gateway.findOperation(id, revision)
+        } catch (error: RuntimeException) {
+            logWarning("이전 예약을 조회하지 못했습니다.", error)
+            null
+        } ?: return
         try {
-            val alarm = operation(id, revision, PendingIntent.FLAG_NO_CREATE) ?: return
-            alarms.cancel(alarm)
-            alarm.cancel()
+            gateway.cancelAlarm(alarm)
         } catch (error: RuntimeException) {
             // The receiver still checks Room if the system delivers this obsolete alarm.
-            Log.w("BellScheduler", "이전 예약을 취소하지 못했습니다.", error)
+            logWarning("이전 예약을 취소하지 못했습니다.", error)
+        } finally {
+            try {
+                alarm.cancel()
+            } catch (error: RuntimeException) {
+                logWarning("이전 PendingIntent를 취소하지 못했습니다.", error)
+            }
         }
     }
 }

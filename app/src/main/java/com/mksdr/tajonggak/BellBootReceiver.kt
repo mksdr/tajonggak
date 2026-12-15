@@ -4,24 +4,24 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
+
+internal fun isBootCompletedAction(action: String?): Boolean =
+    action == Intent.ACTION_BOOT_COMPLETED
 
 class BellBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
-
-        val app = context.applicationContext as BellApplication
-        val pending = goAsync()
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                app.repository.reconcile(afterBoot = true)
-            } catch (error: Exception) {
-                Log.e("BellBootReceiver", "재부팅 후 종소리를 예약하지 못했습니다.", error)
-            } finally {
-                pending.finish()
-            }
+        if (!isBootCompletedAction(intent.action)) return
+        if (!dispatch(context, intent)) {
+            Log.e("BellBootReceiver", "재부팅 후 종소리 복구 작업을 등록하지 못했습니다.")
         }
+    }
+
+    internal fun dispatch(
+        context: Context,
+        intent: Intent,
+        enqueue: (Context) -> Boolean = BellBootJobService::enqueue
+    ): Boolean {
+        if (!isBootCompletedAction(intent.action)) return false
+        return enqueue(context)
     }
 }

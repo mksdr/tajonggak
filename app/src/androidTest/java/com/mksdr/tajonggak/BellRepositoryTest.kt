@@ -172,7 +172,7 @@ class BellRepositoryTest {
         val delivery = checkNotNull(requests.single().deliveryFor(context.packageName))
         repository.withQueuedDelivery(delivery) {
             repository.setEnabled(id, false)
-            assertFalse(repository.consume(delivery.id, delivery.revision, receivedAtMillis))
+            assertFalse(repository.consume(delivery.id, delivery.revision))
         }
         receiver.handOff(serviceContext, incoming, repository, receivedAtMillis)
         assertEquals(1, requests.size)
@@ -180,21 +180,35 @@ class BellRepositoryTest {
     }
 
     @Test
-    fun timelyDeliveryRemainsPlayableAfterWaitingPastTheDeliveryWindow() = runBlocking {
-        val id = repository.add("대기 중", 8, 0, emptySet()).id
-        val revision = alarms.active.keys.single().second
-        val delivery = BellDelivery(id, revision)
-        now = now.plusMinutes(1)
-        val receivedAtMillis = now.toInstant().toEpochMilli()
+    fun queuedDeliveryWaitingPastTheDeliveryWindowExpiresWithoutPlaying() = runBlocking {
+        val onceId = repository.add("만료 대기 1회", 8, 0, emptySet()).id
+        val repeatId = repository.add("만료 대기 반복", 8, 0, setOf(DayOfWeek.MONDAY)).id
+        val onceRev = alarms.active.keys.single { it.first == onceId }.second
+        val repeatRev = alarms.active.keys.single { it.first == repeatId }.second
+        val trigger = now.plusMinutes(1)
+        now = trigger
 
-        repository.withQueuedDelivery(delivery) {
-            now = now.plusSeconds(61)
-            repository.reconcile()
-            assertTrue(repository.isCurrent(id, revision))
-            assertTrue(repository.consume(id, revision, receivedAtMillis))
-            assertFalse(repository.consume(id, revision, receivedAtMillis))
+        repository.withQueuedDelivery(BellDelivery(onceId, onceRev)) {
+            repository.withQueuedDelivery(BellDelivery(repeatId, repeatRev)) {
+                now = trigger.plusSeconds(61)
+                // Reconcile still leaves retirement to the service while deliveries are queued.
+                repository.reconcile()
+                assertTrue(repository.isCurrent(onceId, onceRev))
+                assertTrue(repository.isCurrent(repeatId, repeatRev))
+
+                // Actual playback start past 60s retires without playing.
+                assertFalse(repository.consume(onceId, onceRev))
+                assertFalse(repository.consume(onceId, onceRev))
+                assertFalse(repository.consume(repeatId, repeatRev))
+                assertFalse(repository.consume(repeatId, repeatRev))
+            }
         }
-        assertTrue(alarms.active.isEmpty())
+        assertFalse(checkNotNull(db.bells().find(onceId)).isEnabled)
+        val nextRepeat = checkNotNull(db.bells().find(repeatId))
+        assertTrue(nextRepeat.isEnabled)
+        assertTrue(nextRepeat.revision > repeatRev)
+        assertEquals(trigger.plusWeeks(1).toInstant().toEpochMilli(), nextRepeat.triggerAtMillis)
+        assertEquals(mapOf((repeatId to nextRepeat.revision) to nextRepeat.triggerAtMillis), alarms.active)
     }
 
     @Test
@@ -203,13 +217,12 @@ class BellRepositoryTest {
         val future = repository.add("다음 알람", 8, 15, emptySet())
         val revision = alarms.active.keys.single { it.first == queued.id }.second
         now = now.plusMinutes(1)
-        val receivedAtMillis = now.toInstant().toEpochMilli()
 
         repository.withQueuedDelivery(BellDelivery(queued.id, revision)) {
             alarms.permission = false
             assertEquals(listOf(future.id), repository.reconcile().blockedIds)
-            assertTrue(repository.consume(queued.id, revision, receivedAtMillis))
-            assertFalse(repository.consume(queued.id, revision, receivedAtMillis))
+            assertTrue(repository.consume(queued.id, revision))
+            assertFalse(repository.consume(queued.id, revision))
         }
 
         assertEquals(
@@ -721,8 +734,10 @@ class BellRepositoryTest {
         val initial = checkNotNull(db.bells().find(id))
         val delivery = BellDelivery(id, initial.revision)
         val incoming = Intent().setData("bell://${context.packageName}/$id/${initial.revision}".toUri())
+        val requests = mutableListOf<Intent>()
         val serviceContext = object : ContextWrapper(context) {
             override fun startForegroundService(service: Intent): ComponentName? {
+                requests += service
                 throw IllegalStateException("Background FGS start denied")
             }
         }
@@ -731,17 +746,110 @@ class BellRepositoryTest {
         val receivedAtMillis = now.toInstant().toEpochMilli()
 
         repository.withQueuedDelivery(delivery) {
-            var failed = false
-            try {
-                BellReceiver().handOff(serviceContext, incoming, repository, receivedAtMillis)
-            } catch (_: IllegalStateException) {
-                failed = true
-            }
-            assertTrue(failed)
+            // Duplicate broadcast while already queued is ignored without starting a duplicate FGS.
+            BellReceiver().handOff(serviceContext, incoming, repository, receivedAtMillis, retryDelayMillis = 0L)
+            assertTrue(requests.isEmpty())
+            // Direct failDelivery also ignores an already-queued occurrence.
+            repository.failDelivery(id, initial.revision)
             assertEquals(initial, db.bells().find(id))
-            assertTrue(repository.consume(id, initial.revision, receivedAtMillis))
-            assertFalse(repository.consume(id, initial.revision, receivedAtMillis))
+            assertTrue(repository.consume(id, initial.revision))
+            assertFalse(repository.consume(id, initial.revision))
         }
+    }
+
+    @Test
+    fun receiverHandoffProtectsDeliveryGapAndHandlesRuntimeExceptionAndCancellation() = runBlocking {
+        val protectedId = repository.add("인계 보호", 8, 0, setOf(DayOfWeek.MONDAY)).id
+        val initial = checkNotNull(db.bells().find(protectedId))
+        val delivery = BellDelivery(protectedId, initial.revision)
+        val incoming = Intent().setData("bell://${context.packageName}/$protectedId/${initial.revision}".toUri())
+        val requests = mutableListOf<Intent>()
+        val serviceContext = object : ContextWrapper(context) {
+            override fun startForegroundService(service: Intent): ComponentName? {
+                requests += service
+                return service.component
+            }
+        }
+        now = now.plusMinutes(1)
+        val receivedAtMillis = now.toInstant().toEpochMilli()
+
+        BellReceiver().handOff(serviceContext, incoming, repository, receivedAtMillis, retryDelayMillis = 0L)
+        assertEquals(1, requests.size)
+        val token = checkNotNull(requests.single().handoffTokenOrNull())
+
+        // Duplicate broadcast before service onStartCommand must not launch another FGS.
+        BellReceiver().handOff(serviceContext, incoming, repository, receivedAtMillis, retryDelayMillis = 0L)
+        assertEquals(1, requests.size)
+
+        // Concurrent reconcile / permission revocation / recalculateForTimeChange during the handoff gap
+        // must not retire or block the protected occurrence.
+        alarms.permission = false
+        assertTrue(repository.reconcile().blockedIds.isEmpty())
+        repository.recalculateForTimeChange()
+        assertEquals(initial, db.bells().find(protectedId))
+
+        // Service adopts the token seamlessly and consumes.
+        val leaseId = repository.acquireServiceDelivery(delivery, token)
+        try {
+            assertTrue(repository.consume(protectedId, initial.revision))
+        } finally {
+            repository.releaseServiceDelivery(leaseId)
+        }
+        assertEquals(0, repository.activeProtectedDeliveryCount())
+
+        // Unexpected RuntimeException (other than IllegalStateException/SecurityException) retires delivery once.
+        alarms.permission = true
+        val unexpectedId = repository.add("기타 런타임 예외", 9, 0, setOf(DayOfWeek.MONDAY)).id
+        val unexpectedInitial = checkNotNull(db.bells().find(unexpectedId))
+        val unexpectedIntent = Intent()
+            .setData("bell://${context.packageName}/$unexpectedId/${unexpectedInitial.revision}".toUri())
+        val unexpectedRequests = mutableListOf<Intent>()
+        val brokenContext = object : ContextWrapper(context) {
+            override fun startForegroundService(service: Intent): ComponentName? {
+                unexpectedRequests += service
+                throw UnsupportedOperationException("Unexpected service start error")
+            }
+        }
+        var caughtUnexpected = false
+        try {
+            BellReceiver().handOff(brokenContext, unexpectedIntent, repository, receivedAtMillis, retryDelayMillis = 0L)
+        } catch (_: UnsupportedOperationException) {
+            caughtUnexpected = true
+        }
+        assertTrue(caughtUnexpected)
+        assertEquals(1, unexpectedRequests.size)
+        assertEquals(0, repository.activeProtectedDeliveryCount())
+        val advancedUnexpected = checkNotNull(db.bells().find(unexpectedId))
+        assertTrue(advancedUnexpected.revision > unexpectedInitial.revision)
+
+        // Cancellation during retry delay releases handoff protection without retiring the occurrence.
+        val cancelId = repository.add("인계 취소", 10, 0, setOf(DayOfWeek.MONDAY)).id
+        val cancelInitial = checkNotNull(db.bells().find(cancelId))
+        val cancelIntent = Intent()
+            .setData("bell://${context.packageName}/$cancelId/${cancelInitial.revision}".toUri())
+        val firstAttemptFailed = CompletableDeferred<Unit>()
+        val transientFailContext = object : ContextWrapper(context) {
+            override fun startForegroundService(service: Intent): ComponentName? {
+                firstAttemptFailed.complete(Unit)
+                throw IllegalStateException("Transient FGS error")
+            }
+        }
+        val handOffJob = async {
+            BellReceiver().handOff(
+                transientFailContext,
+                cancelIntent,
+                repository,
+                receivedAtMillis,
+                retryDelayMillis = 10_000L
+            )
+        }
+        withTimeout(5_000) { firstAttemptFailed.await() }
+        assertTrue(repository.hasProtectedDelivery(BellDelivery(cancelId, cancelInitial.revision)))
+        handOffJob.cancel()
+        withTimeout(5_000) { handOffJob.join() }
+
+        assertEquals(0, repository.activeProtectedDeliveryCount())
+        assertEquals(cancelInitial, db.bells().find(cancelId))
     }
 
     @Test
@@ -1217,6 +1325,113 @@ class BellRepositoryTest {
         val serviceInfo = pm.getServiceInfo(expectedService, 0)
         assertFalse(serviceInfo.exported)
         assertEquals(JobService.PERMISSION_BIND, serviceInfo.permission)
+    }
+
+    @Test
+    fun bootReceiverAndBootJobServiceRestoreSchedulesCoalesceAndRegisterInManifest() = runBlocking {
+        val receiver = BellBootReceiver()
+        val jobService = BellBootJobService()
+        val finishCalls = CopyOnWriteArrayList<Boolean>()
+        var dispatchCount = 0
+        val enqueue: (android.content.Context) -> Boolean = {
+            dispatchCount += 1
+            true
+        }
+        try {
+            assertFalse(receiver.dispatch(context, Intent(Intent.ACTION_TIME_CHANGED), enqueue))
+            assertEquals(0, dispatchCount)
+            assertTrue(receiver.dispatch(context, Intent(Intent.ACTION_BOOT_COMPLETED), enqueue))
+            assertEquals(1, dispatchCount)
+
+            val future = repository.add("재부팅 미래", 8, 30, setOf(DayOfWeek.MONDAY))
+            val due = repository.add("재부팅 정각", 8, 0, emptySet())
+            val expiredOnce = repository.add("재부팅 만료", 7, 50, emptySet())
+            val manualOff = repository.add("직접 끔", 9, 0, emptySet())
+            repository.setEnabled(manualOff.id, false)
+
+            // Adjust expiredOnce trigger to the past (already expired at 08:00:10).
+            val pastTrigger = ZonedDateTime.parse("2026-12-14T07:50:00+09:00[Asia/Seoul]")
+                .toInstant().toEpochMilli()
+            db.bells().update(checkNotNull(db.bells().find(expiredOnce.id)).copy(triggerAtMillis = pastTrigger))
+            alarms.active.clear()
+            reopen()
+            now = ZonedDateTime.parse("2026-12-14T08:00:10+09:00[Asia/Seoul]")
+
+            assertTrue(jobService.startRecovery(repository) { finishCalls += it })
+            withTimeout(10_000) { jobService.awaitWork() }
+            reopen()
+
+            assertEquals(listOf(false), finishCalls.toList())
+            val futureSaved = checkNotNull(db.bells().find(future.id))
+            val dueSaved = checkNotNull(db.bells().find(due.id))
+            assertTrue(futureSaved.isEnabled)
+            assertTrue(dueSaved.isEnabled)
+            assertFalse(checkNotNull(db.bells().find(expiredOnce.id)).isEnabled)
+            assertFalse(checkNotNull(db.bells().find(manualOff.id)).isEnabled)
+            assertEquals(
+                setOf(future.id to futureSaved.revision, due.id to dueSaved.revision),
+                alarms.active.keys
+            )
+
+            // JobInfo coalescing by BOOT_RECONCILE_JOB_ID, expedited fallback, and real JobScheduler acceptance.
+            val expectedService = ComponentName(context, BellBootJobService::class.java)
+            val pendingById = mutableMapOf<Int, JobInfo>()
+            repeat(3) {
+                assertTrue(BellBootJobService.enqueue(context) { info ->
+                    pendingById[info.id] = info
+                    JobScheduler.RESULT_SUCCESS
+                })
+            }
+            assertEquals(setOf(BOOT_RECONCILE_JOB_ID), pendingById.keys)
+            val coalesced = pendingById.getValue(BOOT_RECONCILE_JOB_ID)
+            assertEquals(expectedService, coalesced.service)
+            assertTrue(coalesced.isPersisted)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                assertTrue(coalesced.isExpedited)
+            } else {
+                assertEquals(0L, coalesced.maxExecutionDelayMillis)
+            }
+
+            val fallbackPending = mutableMapOf<Int, JobInfo>()
+            assertTrue(BellBootJobService.enqueue(context) { info ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && info.isExpedited) {
+                    JobScheduler.RESULT_FAILURE
+                } else {
+                    fallbackPending[info.id] = info
+                    JobScheduler.RESULT_SUCCESS
+                }
+            })
+            val fallback = fallbackPending.getValue(BOOT_RECONCILE_JOB_ID)
+            assertTrue(fallback.isPersisted)
+            assertEquals(0L, fallback.maxExecutionDelayMillis)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                assertFalse(fallback.isExpedited)
+            }
+
+            val scheduler = context.getSystemService(JobScheduler::class.java)!!
+            try {
+                scheduler.cancel(BOOT_RECONCILE_JOB_ID)
+                assertTrue(BellBootJobService.enqueue(context))
+            } finally {
+                scheduler.cancel(BOOT_RECONCILE_JOB_ID)
+            }
+
+            val pm = context.packageManager
+            val receiverComponent = ComponentName(context, BellBootReceiver::class.java)
+            val receiverInfo = pm.getReceiverInfo(receiverComponent, 0)
+            assertFalse(receiverInfo.exported)
+            val matches = pm.queryBroadcastReceivers(
+                Intent(Intent.ACTION_BOOT_COMPLETED).setPackage(context.packageName),
+                0
+            )
+            assertTrue(matches.any { it.activityInfo.name == BellBootReceiver::class.java.name })
+
+            val bootServiceInfo = pm.getServiceInfo(expectedService, 0)
+            assertFalse(bootServiceInfo.exported)
+            assertEquals(JobService.PERMISSION_BIND, bootServiceInfo.permission)
+        } finally {
+            jobService.onDestroy()
+        }
     }
 
     private class InterruptedRegistration : RuntimeException()
