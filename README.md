@@ -209,7 +209,7 @@ GitHub Actions의 **Conventional Commits** 검사는 PR에 포함된 커밋을 �
 
 ## 버전과 배포
 
-앱 버전은 SemVer를 사용하며 첫 정식 버전은 `0.1.0`입니다. GitHub Releases에 서명된 `tajonggak-v0.1.0.apk`와 `.sha256` 파일을 함께 제공합니다. 배포 승인, GitHub App과 서명 키 설정, 장애 복구, 업데이트 시 데이터 보존 확인은 [릴리스 운영 문서](docs/RELEASE.md)를 따릅니다. 배포별 변경 사항은 [CHANGELOG.md](CHANGELOG.md)에서 확인할 수 있습니다.
+앱 버전은 SemVer를 사용하며 첫 정식 버전은 `0.1.0`입니다. 첫 정식 릴리스가 공개되면 GitHub Releases에서 서명된 `tajonggak-v0.1.0.apk`와 체크섬 `tajonggak-v0.1.0.apk.sha256`을 다운로드할 수 있습니다. 배포 승인, GitHub App과 서명 키 설정, 장애 복구, 업데이트 시 데이터 보존 확인은 [릴리스 운영 문서](docs/RELEASE.md)를 따릅니다. 배포별 변경 사항은 [CHANGELOG.md](CHANGELOG.md)에서 확인할 수 있습니다.
 
 ## 로드맵
 

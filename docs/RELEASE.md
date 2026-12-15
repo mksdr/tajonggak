@@ -36,7 +36,7 @@
 
 1. 초기 저장소에는 릴리스 태그가 없고 매니페스트는 `{}`입니다. `initial-version: 0.1.0`은 Release Please가 이전 릴리스를 찾지 못했을 때 제안할 버전입니다. `bootstrap-sha`는 생략했으므로 첫 PR은 `master`의 초기 이력부터 Release Please가 인식하는 변경 사항을 모읍니다. 현재 기능 커밋인 #4–#11이 첫 변경 이력에 반영되는지 확인합니다. 도구는 기본 공개 섹션에 포함되는 커밋과 호환성 변경을 기재하므로 예전 비표준 제목, `ci` 및 `chore`처럼 숨겨진 섹션의 커밋은 빠질 수 있습니다. [Release Please 초기화](https://github.com/googleapis/release-please/blob/v17.12.0/docs/manifest-releaser.md#bootstrapping)
 2. 설정을 마치면 저장소 변수 `RELEASE_ENABLED=true`를 등록하고 **Actions → Android Release → Run workflow**에서 `master`와 빈 `retry_tag`로 실행합니다. 이후에는 `master` 푸시가 실행을 시작합니다. Release Please의 `simple` 전략은 앱 매니페스트와 `CHANGELOG.md`를 갱신합니다. 선택 사항인 `version.txt`는 이 저장소에서 사용하지 않습니다.
-3. `chore(master): release 0.1.0` PR을 확인합니다. 자동 생성 커밋도 같은 Conventional Commits 형식입니다. 버전과 변경 이력, 두 필수 CI 체크, 아래 유지보수 항목을 검토한 뒤 PR 제목과 본문을 유지하고 직접 squash merge합니다. **이 병합이 배포 승인입니다.**
+3. [첫 배포 점검 항목](../ROADMAP.md#첫-배포-범위)을 완료한 뒤 `chore(master): release 0.1.0` PR을 검토합니다. 자동 생성 커밋도 같은 Conventional Commits 형식입니다. 버전과 변경 이력, 두 필수 CI 체크, 아래 유지보수 항목을 확인한 뒤 PR 제목과 본문을 유지하고 직접 squash merge합니다. **이 병합이 배포 승인입니다.**
 4. [Android Release](../.github/workflows/release.yml)가 Release Please로 해당 병합 커밋과 버전을 가리키는 Draft를 만듭니다. 같은 실행에서 그 커밋의 테스트와 Debug·Release Lint, R8 빌드를 다시 수행합니다. 배포 작업은 `zipalign`과 `apksigner verify`를 실행하고 서명 인증서, 앱 ID와 APK 버전을 확인합니다.
 5. GitHub가 반환한 두 첨부 파일의 SHA-256이 로컬 파일과 일치하면 Release Please가 지정한 `v0.1.0` 태그를 병합 커밋에 생성하고 Draft를 공개합니다. 배포 파일은 `tajonggak-v0.1.0.apk` 및 `tajonggak-v0.1.0.apk.sha256`입니다. 파일을 받은 뒤 같은 디렉터리에서 `sha256sum -c tajonggak-v0.1.0.apk.sha256`으로 검사합니다. Windows에서는 `Get-FileHash .\tajonggak-v0.1.0.apk -Algorithm SHA256`의 결과를 `.sha256` 첫 필드와 비교합니다.
 
