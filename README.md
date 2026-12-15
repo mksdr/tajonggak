@@ -159,12 +159,12 @@ Windows PowerShell 환경에서는 `./gradlew` 대신 `.\gradlew.bat`를 사용�
 ./gradlew testDebugUnitTest
 
 # Android Lint 검사
-./gradlew lintDebug
+./gradlew lintDebug lintRelease
 
 # Debug APK 빌드
 ./gradlew assembleDebug
 
-# Release APK 빌드 (R8 최적화 포함)
+# 무서명 Release APK 빌드 (R8 최적화 포함)
 ./gradlew assembleRelease
 
 # 계측 테스트 실행 (연결된 Android 기기 또는 에뮬레이터 필요)
@@ -194,7 +194,7 @@ Windows PowerShell 환경에서는 `./gradlew` 대신 `.\gradlew.bat`를 사용�
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)은 `master` 브랜치에 대한 `push`·`pull_request`와 모든 브랜치에서의 수동 실행(`workflow_dispatch`) 시 아래 항목을 자동으로 검증합니다.
 
 1. 단위 테스트 (`testDebugUnitTest`)
-2. Android Lint (`lintDebug`)
+2. Android Lint (`lintDebug`, `lintRelease`)
 3. Debug / Release 빌드 (`assembleDebug`, `assembleRelease`)
 
 ### 커밋 메시지
@@ -206,6 +206,10 @@ Windows PowerShell 환경에서는 `./gradlew` 대신 `.\gradlew.bat`를 사용�
 허용 유형은 `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `style`, `build`, `ci`, `chore`, `revert`입니다.
 
 GitHub Actions의 **Conventional Commits** 검사는 PR에 포함된 커밋을 모두 검사합니다. 실패하면 로그에 표시된 커밋의 메시지를 수정하고 다시 푸시합니다. 부모가 둘 이상이고 제목이 Git의 기본 병합 메시지 형식과 일치하는 커밋은 예외입니다.
+
+## 버전과 배포
+
+앱 버전은 SemVer를 사용하며 첫 정식 버전은 `0.1.0`입니다. 첫 정식 릴리스가 공개되면 GitHub Releases에서 서명된 `tajonggak-v0.1.0.apk`와 체크섬 `tajonggak-v0.1.0.apk.sha256`을 다운로드할 수 있습니다. 배포 승인, GitHub App과 서명 키 설정, 장애 복구, 업데이트 시 데이터 보존 확인은 [릴리스 운영 문서](docs/RELEASE.md)를 따릅니다. 배포별 변경 사항은 [CHANGELOG.md](CHANGELOG.md)에서 확인할 수 있습니다.
 
 ## 로드맵
 
