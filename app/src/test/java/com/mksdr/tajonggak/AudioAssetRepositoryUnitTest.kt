@@ -5,16 +5,22 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
+import java.io.SyncFailedException
 import java.nio.file.Files
 import java.time.DayOfWeek
 import java.time.ZonedDateTime
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -126,10 +132,18 @@ class AudioAssetRepositoryUnitTest {
         )
         assertEquals(atLimit, repository.find(imported.id))
 
-        // Invalid start or exceeding original duration rejected.
+        // Invalid start, misaligned edit step, or exceeding original duration rejected.
         assertEquals(
             AudioAssetResult.Failure(AudioAssetError.NegativeStartOffset),
             repository.updateClip(imported.id, startOffsetMillis = -100L, playbackDurationMillis = 5_000L)
+        )
+        assertEquals(
+            AudioAssetResult.Failure(AudioAssetError.UnsupportedTimeStep),
+            repository.updateClip(imported.id, startOffsetMillis = 150L, playbackDurationMillis = 5_000L)
+        )
+        assertEquals(
+            AudioAssetResult.Failure(AudioAssetError.UnsupportedTimeStep),
+            repository.updateClip(imported.id, startOffsetMillis = 0L, playbackDurationMillis = 5_050L)
         )
         assertEquals(
             AudioAssetResult.Failure(AudioAssetError.ClipExceedsOriginalDuration),
@@ -198,6 +212,74 @@ class AudioAssetRepositoryUnitTest {
             repository.import("손상 오디오") { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }
         )
         assertTrue(fileStore.listStoredFiles().isEmpty())
+
+        // 5b. Probe throwing exceptions maps to Failure instead of escaping and rolls back temp file.
+        probe.onProbe = { throw IOException("Read error during probe") }
+        assertEquals(
+            AudioAssetResult.Failure(AudioAssetError.IoFailure),
+            repository.import("프로브 IO 오류") { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }
+        )
+        assertTrue(fileStore.listStoredFiles().isEmpty())
+
+        probe.onProbe = { throw IllegalStateException("Unexpected decoder exception") }
+        assertEquals(
+            AudioAssetResult.Failure(AudioAssetError.CorruptedAudio),
+            repository.import("프로브 예외") { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }
+        )
+        probe.onProbe = null
+        assertTrue(fileStore.listStoredFiles().isEmpty())
+
+        // 5c. fsync failure propagates storage error while recognized unsupported-sync error succeeds.
+        probe.result = AudioProbeResult.Valid(durationMillis = 5_000L, mimeType = "audio/mpeg")
+        val failingSyncStore = AudioFileStore(
+            baseDir = File(tempDir, AUDIO_ASSETS_DIRECTORY),
+            syncOutput = { throw SyncFailedException("Hardware write-back I/O error") }
+        )
+        val failingSyncRepo = AudioAssetRepository(
+            audioAssetDao = audioAssetDao,
+            bellDao = bellDao,
+            transactionRunner = transactionRunner,
+            fileStore = failingSyncStore,
+            metadataProbe = probe
+        )
+        assertEquals(
+            AudioAssetResult.Failure(AudioAssetError.IoFailure),
+            failingSyncRepo.import("동기화 실패") { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }
+        )
+        assertTrue(failingSyncStore.listStoredFiles().isEmpty())
+
+        val enospcSyncStore = AudioFileStore(
+            baseDir = File(tempDir, AUDIO_ASSETS_DIRECTORY),
+            syncOutput = { throw IOException("fsync failed: ENOSPC (No space left on device)") }
+        )
+        val enospcSyncRepo = AudioAssetRepository(
+            audioAssetDao = audioAssetDao,
+            bellDao = bellDao,
+            transactionRunner = transactionRunner,
+            fileStore = enospcSyncStore,
+            metadataProbe = probe
+        )
+        assertEquals(
+            AudioAssetResult.Failure(AudioAssetError.InsufficientStorage),
+            enospcSyncRepo.import("동기화 용량 부족") { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }
+        )
+        assertTrue(enospcSyncStore.listStoredFiles().isEmpty())
+
+        val unsupportedSyncStore = AudioFileStore(
+            baseDir = File(tempDir, AUDIO_ASSETS_DIRECTORY),
+            syncOutput = { throw IOException("fsync failed: EINVAL (Invalid argument)") }
+        )
+        val unsupportedSyncRepo = AudioAssetRepository(
+            audioAssetDao = audioAssetDao,
+            bellDao = bellDao,
+            transactionRunner = transactionRunner,
+            fileStore = unsupportedSyncStore,
+            metadataProbe = probe
+        )
+        val syncedAsset = (unsupportedSyncRepo.import("fsync 미지원") { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }
+            as AudioAssetResult.Success).value
+        assertEquals(AudioAssetResult.Success(AudioAssetDeletion(syncedAsset, 0)), unsupportedSyncRepo.delete(syncedAsset.id))
+        assertTrue(unsupportedSyncStore.listStoredFiles().isEmpty())
 
         // 6. Insufficient storage (ENOSPC) during file copy maps cleanly and removes temp file.
         val enospcStore = AudioFileStore(
@@ -320,6 +402,48 @@ class AudioAssetRepositoryUnitTest {
         }
         assertTrue(insertCancelled)
         assertTrue(audioAssetDao.getAll().isEmpty())
+        assertTrue(fileStore.listStoredFiles().isEmpty())
+        assertTrue(fileStore.snapshotActiveFileNames().isEmpty())
+    }
+
+    @Test
+    fun importCancellationUnblocksBlockedInputStreamReadAndRollsBackPromptly() = runBlocking {
+        val readEntered = CompletableDeferred<Unit>()
+        val closedFlag = AtomicBoolean(false)
+        val unblockLatch = CountDownLatch(1)
+        val blockingStream = object : InputStream() {
+            override fun read(): Int {
+                readEntered.complete(Unit)
+                return try {
+                    unblockLatch.await(10, TimeUnit.SECONDS)
+                    if (closedFlag.get()) throw IOException("Stream closed")
+                    -1
+                } catch (_: InterruptedException) {
+                    throw IOException("Interrupted")
+                }
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int = read()
+
+            override fun close() {
+                closedFlag.set(true)
+                unblockLatch.countDown()
+            }
+        }
+
+        val job = async(Dispatchers.Default) {
+            repository.import("블로킹 스트림 취소") { blockingStream }
+        }
+        withTimeout(5_000) { readEntered.await() }
+        job.cancel()
+        var cancelled = false
+        try {
+            withTimeout(5_000) { job.await() }
+        } catch (_: CancellationException) {
+            cancelled = true
+        }
+        assertTrue(cancelled)
+        assertTrue(closedFlag.get())
         assertTrue(fileStore.listStoredFiles().isEmpty())
         assertTrue(fileStore.snapshotActiveFileNames().isEmpty())
     }
@@ -479,6 +603,75 @@ class AudioAssetRepositoryUnitTest {
     }
 
     @Test
+    fun deleteRestoresDatabaseStateWhenPhysicalFileDeletionFails() = runBlocking {
+        val failingDeleteStore = AudioFileStore(
+            baseDir = File(tempDir, AUDIO_ASSETS_DIRECTORY),
+            deleteTargetFile = { AudioFileDeleteResult.Failed }
+        )
+        val repo = AudioAssetRepository(
+            audioAssetDao = audioAssetDao,
+            bellDao = bellDao,
+            transactionRunner = transactionRunner,
+            fileStore = failingDeleteStore,
+            metadataProbe = probe,
+            nowMillis = { nowEpochMillis }
+        )
+        val asset = (repo.import("삭제 실패 음원") { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }
+            as AudioAssetResult.Success).value
+        val bell1 = bellRepository.add("1교시", 8, 40, emptySet(), audioAssetId = asset.id, volume = 70)
+        val bell2 = bellRepository.add("2교시", 9, 40, emptySet(), audioAssetId = asset.id, volume = 25)
+
+        val result = repo.delete(asset.id)
+        assertEquals(AudioAssetResult.Failure(AudioAssetError.IoFailure), result)
+
+        // Both the asset row (with original ID) and bell references are restored!
+        assertEquals(asset, repo.find(asset.id))
+        assertEquals(asset.id, checkNotNull(bellDao.find(bell1.id)).audioAssetId)
+        assertEquals(70, checkNotNull(bellDao.find(bell1.id)).volume)
+        assertEquals(asset.id, checkNotNull(bellDao.find(bell2.id)).audioAssetId)
+        assertEquals(25, checkNotNull(bellDao.find(bell2.id)).volume)
+        assertTrue(repo.resolveReadableFile(asset) is AudioFileAvailability.Readable)
+        assertTrue(failingDeleteStore.snapshotActiveFileNames().isEmpty())
+    }
+
+    @Test
+    fun deleteAbortsBeforeMutationWhenCancelledWhileWaitingForLock() = runBlocking {
+        val sharedLock = Mutex()
+        val lockedRepo = AudioAssetRepository(
+            audioAssetDao = audioAssetDao,
+            bellDao = bellDao,
+            transactionRunner = transactionRunner,
+            fileStore = fileStore,
+            metadataProbe = probe,
+            bellMutationLock = sharedLock,
+            nowMillis = { nowEpochMillis }
+        )
+        val asset = (lockedRepo.import("취소 대상 음원") { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }
+            as AudioAssetResult.Success).value
+        val bell = bellRepository.add("아침", 8, 0, emptySet(), audioAssetId = asset.id, volume = 80)
+
+        // Hold bellMutationLock, start delete, then cancel before lock is released.
+        sharedLock.lock()
+        val deleteJob = async(Dispatchers.Default) {
+            lockedRepo.delete(asset.id)
+        }
+        deleteJob.cancel()
+        sharedLock.unlock()
+
+        var cancelled = false
+        try {
+            deleteJob.await()
+        } catch (_: CancellationException) {
+            cancelled = true
+        }
+        assertTrue(cancelled)
+        assertEquals(asset, lockedRepo.find(asset.id))
+        assertEquals(asset.id, checkNotNull(bellDao.find(bell.id)).audioAssetId)
+        assertTrue(lockedRepo.resolveReadableFile(asset) is AudioFileAvailability.Readable)
+        assertTrue(fileStore.snapshotActiveFileNames().isEmpty())
+    }
+
+    @Test
     fun bellRepositoryPreservesAndValidatesAudioAssetIdAndVolume() = runBlocking {
         val asset = (repository.import("테스트 음원") { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }
             as AudioAssetResult.Success).value
@@ -507,6 +700,19 @@ class AudioAssetRepositoryUnitTest {
         ).bell
         assertNull(clearedUpdated.audioAssetId)
         assertEquals(45, clearedUpdated.volume)
+
+        // 6-arg update assigning or clearing audioAssetId preserves the bell's saved volume!
+        val reassigned = checkNotNull(
+            bellRepository.update(customBell.id, "음원만 변경", 8, 35, emptySet(), audioAssetId = asset.id)
+        ).bell
+        assertEquals(asset.id, reassigned.audioAssetId)
+        assertEquals(45, reassigned.volume)
+
+        val clearedPreservingVolume = checkNotNull(
+            bellRepository.update(customBell.id, "기본음만 복귀", 8, 40, emptySet(), audioAssetId = null)
+        ).bell
+        assertNull(clearedPreservingVolume.audioAssetId)
+        assertEquals(45, clearedPreservingVolume.volume)
 
         // Invalid volumes rejected with IllegalArgumentException.
         for (invalidVolume in listOf(-1, 101)) {

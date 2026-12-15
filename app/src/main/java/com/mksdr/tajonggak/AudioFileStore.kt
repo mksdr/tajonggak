@@ -13,8 +13,10 @@ import java.nio.file.StandardCopyOption
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.runInterruptible
 
 internal const val AUDIO_TEMP_FILE_SUFFIX = ".tmp"
 private const val AUDIO_ASSET_KEY_PREFIX = "asset_"
@@ -23,6 +25,12 @@ private const val COPY_BUFFER_SIZE_BYTES = 16 * 1024
 private const val MAX_STORAGE_KEY_LENGTH = 128
 
 private val STORAGE_KEY_PATTERN = Regex("^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+internal sealed interface AudioFileDeleteResult {
+    data object Deleted : AudioFileDeleteResult
+    data object AlreadyMissing : AudioFileDeleteResult
+    data object Failed : AudioFileDeleteResult
+}
 
 internal fun isValidStorageKey(storageKey: String): Boolean {
     if (storageKey.isEmpty() || storageKey.length > MAX_STORAGE_KEY_LENGTH) return false
@@ -57,6 +65,32 @@ internal fun isInsufficientStorageError(throwable: Throwable): Boolean {
     return false
 }
 
+internal fun isUnsupportedSyncError(throwable: Throwable): Boolean {
+    if (isInsufficientStorageError(throwable)) return false
+    val visited = HashSet<Throwable>()
+    var current: Throwable? = throwable
+    while (current != null && visited.add(current)) {
+        if (isUnsupportedSyncErrnoException(current)) {
+            return true
+        }
+        val message = current.message?.lowercase(Locale.ROOT)
+        if (message != null && (
+                "einval" in message ||
+                    "enotsup" in message ||
+                    "eopnotsupp" in message ||
+                    "enosys" in message ||
+                    "operation not supported" in message ||
+                    "function not implemented" in message ||
+                    "invalid argument" in message
+                )
+        ) {
+            return true
+        }
+        current = current.cause
+    }
+    return false
+}
+
 private fun isEnospcErrnoException(throwable: Throwable): Boolean = try {
     if (throwable is ErrnoException) {
         val enospc = OsConstants.ENOSPC
@@ -66,6 +100,27 @@ private fun isEnospcErrnoException(throwable: Throwable): Boolean = try {
     }
 } catch (_: Throwable) {
     // Plain JVM unit tests use stubbed android.jar classes where OsConstants/ErrnoException may throw.
+    false
+}
+
+private fun isUnsupportedSyncErrnoException(throwable: Throwable): Boolean = try {
+    if (throwable is ErrnoException) {
+        val errno = throwable.errno
+        if (errno <= 0) {
+            false
+        } else {
+            val unsupported = intArrayOf(
+                OsConstants.EINVAL,
+                OsConstants.ENOSYS,
+                OsConstants.ENOTSUP,
+                OsConstants.EOPNOTSUPP
+            )
+            unsupported.any { it > 0 && errno == it }
+        }
+    } else {
+        false
+    }
+} catch (_: Throwable) {
     false
 }
 
@@ -90,32 +145,64 @@ internal suspend fun streamCopyWithCancellation(
 ): Long {
     val buffer = ByteArray(bufferSize)
     var totalBytes = 0L
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        val read = try {
-            input.read(buffer)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: IOException) {
-            throw AudioSourceReadException(error)
-        } catch (error: SecurityException) {
-            throw AudioSourceReadException(error)
-        } catch (error: RuntimeException) {
-            throw AudioSourceReadException(error)
+    val cancelCloseHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+        if (cause != null) {
+            try {
+                input.close()
+            } catch (_: IOException) {
+                // Best-effort close to unblock a blocked read upon cancellation.
+            }
         }
-        if (read < 0) break
-        if (read == 0) continue
-        currentCoroutineContext().ensureActive()
-        try {
-            output.write(buffer, 0, read)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: IOException) {
-            throw AudioStorageWriteException(error)
-        }
-        totalBytes += read.toLong()
     }
-    return totalBytes
+    try {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val read = try {
+                runInterruptible { input.read(buffer) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: IOException) {
+                currentCoroutineContext().ensureActive()
+                throw AudioSourceReadException(error)
+            } catch (error: SecurityException) {
+                currentCoroutineContext().ensureActive()
+                throw AudioSourceReadException(error)
+            } catch (error: RuntimeException) {
+                currentCoroutineContext().ensureActive()
+                throw AudioSourceReadException(error)
+            }
+            if (read < 0) break
+            if (read == 0) continue
+            currentCoroutineContext().ensureActive()
+            try {
+                runInterruptible { output.write(buffer, 0, read) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: IOException) {
+                currentCoroutineContext().ensureActive()
+                throw AudioStorageWriteException(error)
+            }
+            totalBytes += read.toLong()
+        }
+        return totalBytes
+    } finally {
+        cancelCloseHandle?.dispose()
+    }
+}
+
+private fun defaultDeleteFile(file: File): AudioFileDeleteResult {
+    if (!file.exists()) return AudioFileDeleteResult.AlreadyMissing
+    return try {
+        if (Files.deleteIfExists(file.toPath())) {
+            AudioFileDeleteResult.Deleted
+        } else {
+            AudioFileDeleteResult.AlreadyMissing
+        }
+    } catch (_: IOException) {
+        if (!file.exists()) AudioFileDeleteResult.AlreadyMissing else AudioFileDeleteResult.Failed
+    } catch (_: SecurityException) {
+        if (!file.exists()) AudioFileDeleteResult.AlreadyMissing else AudioFileDeleteResult.Failed
+    }
 }
 
 internal class AudioFileStore(
@@ -128,7 +215,9 @@ internal class AudioFileStore(
     },
     private val streamCopier: suspend (InputStream, OutputStream) -> Long = { input, output ->
         streamCopyWithCancellation(input, output)
-    }
+    },
+    private val syncOutput: (FileOutputStream) -> Unit = { it.fd.sync() },
+    private val deleteTargetFile: (File) -> AudioFileDeleteResult = ::defaultDeleteFile
 ) {
     private val activeLock = Any()
     private val activeFileCounts = HashMap<String, Int>()
@@ -148,6 +237,14 @@ internal class AudioFileStore(
                 activeFileCounts[fileName] = count - 1
             }
         }
+    }
+
+    fun acquireActiveFile(fileName: String) {
+        registerActive(fileName)
+    }
+
+    fun releaseActiveFile(fileName: String) {
+        unregisterActive(fileName)
     }
 
     fun snapshotActiveFileNames(): Set<String> = synchronized(activeLock) {
@@ -194,9 +291,11 @@ internal class AudioFileStore(
             try {
                 out.flush()
                 try {
-                    out.fd.sync()
-                } catch (_: IOException) {
-                    // Some filesystems do not support fsync; flush already completed.
+                    syncOutput(out)
+                } catch (error: IOException) {
+                    if (!isUnsupportedSyncError(error)) {
+                        throw error
+                    }
                 }
             } catch (error: IOException) {
                 throw AudioStorageWriteException(error)
@@ -285,11 +384,10 @@ internal class AudioFileStore(
         return AudioFileAvailability.Readable(file = file, fileSizeBytes = size)
     }
 
-    fun deleteFile(storageKey: String): Boolean {
-        if (!isValidStorageKey(storageKey)) return false
-        val file = resolveSafeChild(storageKey) ?: return false
-        if (!file.exists()) return false
-        return file.delete()
+    fun deleteFile(storageKey: String): AudioFileDeleteResult {
+        if (!isValidStorageKey(storageKey)) return AudioFileDeleteResult.Failed
+        val file = resolveSafeChild(storageKey) ?: return AudioFileDeleteResult.Failed
+        return deleteTargetFile(file)
     }
 
     fun listStoredFiles(): List<File> {

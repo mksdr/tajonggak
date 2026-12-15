@@ -138,6 +138,13 @@ fun validateAudioClip(
     if (playbackDurationMillis > remainingDurationMillis) {
         return AudioAssetResult.Failure(AudioAssetError.ClipExceedsOriginalDuration)
     }
+    if (
+        startOffsetMillis % TIME_EDIT_STEP_MILLIS != 0L ||
+        (playbackDurationMillis % TIME_EDIT_STEP_MILLIS != 0L &&
+            playbackDurationMillis != remainingDurationMillis)
+    ) {
+        return AudioAssetResult.Failure(AudioAssetError.UnsupportedTimeStep)
+    }
     return AudioAssetResult.Success(
         AudioClip(
             startOffsetMillis = startOffsetMillis,

@@ -1,6 +1,7 @@
 package com.mksdr.tajonggak
 
 import java.io.IOException
+import java.io.SyncFailedException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -110,6 +111,25 @@ class AudioAssetDomainTest {
         assertEquals(
             AudioAssetResult.Failure(AudioAssetError.ClipExceedsOriginalDuration),
             validateAudioClip(originalDurationMillis = 10_000L, startOffsetMillis = 6_000L, playbackDurationMillis = 5_000L)
+        )
+
+        // Misaligned 100ms edit step rejected unless duration ends at originalDurationMillis.
+        assertEquals(
+            AudioAssetResult.Failure(AudioAssetError.UnsupportedTimeStep),
+            validateAudioClip(originalDurationMillis = 5_250L, startOffsetMillis = 150L, playbackDurationMillis = 1_000L)
+        )
+        assertEquals(
+            AudioAssetResult.Failure(AudioAssetError.UnsupportedTimeStep),
+            validateAudioClip(originalDurationMillis = 5_250L, startOffsetMillis = 0L, playbackDurationMillis = 150L)
+        )
+        assertEquals(
+            AudioAssetResult.Failure(AudioAssetError.UnsupportedTimeStep),
+            validateAudioClip(originalDurationMillis = 5_250L, startOffsetMillis = 5_050L, playbackDurationMillis = 200L)
+        )
+        // Non-100ms duration reaching exact end from a 100ms-aligned start is allowed.
+        assertEquals(
+            AudioAssetResult.Success(AudioClip(5_200L, 50L)),
+            validateAudioClip(originalDurationMillis = 5_250L, startOffsetMillis = 5_200L, playbackDurationMillis = 50L)
         )
     }
 
@@ -270,5 +290,48 @@ class AudioAssetDomainTest {
         assertTrue(isInsufficientStorageError(RuntimeException("outer", IOException("No space left on device"))))
         assertTrue(isInsufficientStorageError(IOException("There is not enough space on the disk")))
         assertFalse(isInsufficientStorageError(IOException("Permission denied")))
+
+        assertTrue(isUnsupportedSyncError(IOException("fsync failed: EINVAL (Invalid argument)")))
+        assertTrue(isUnsupportedSyncError(IOException("ENOTSUP: Operation not supported")))
+        assertTrue(isUnsupportedSyncError(IOException("EOPNOTSUPP")))
+        assertTrue(isUnsupportedSyncError(IOException("ENOSYS: Function not implemented")))
+        assertFalse(isUnsupportedSyncError(SyncFailedException("sync failed")))
+        assertFalse(isUnsupportedSyncError(IOException("EIO: Input/output error")))
+        assertFalse(isUnsupportedSyncError(IOException("ENOSPC: No space left on device")))
+    }
+
+    @Test
+    fun playerPrepareFailureDistinguishesUnsupportedCodecFromCorruptedAudio() {
+        val supported = setOf("audio/mpeg", "audio/mp4a-latm", "audio/raw")
+        val hasDecoder: (String) -> Boolean = { it in supported }
+
+        assertEquals(
+            AudioProbeResult.UnsupportedFormat,
+            classifyPlayerPrepareFailure("audio/x-ms-wma", "audio/x-ms-wma", hasDecoder)
+        )
+        assertEquals(
+            AudioProbeResult.UnsupportedFormat,
+            classifyPlayerPrepareFailure("audio/ac3", "video/mp4", hasDecoder)
+        )
+        assertEquals(
+            AudioProbeResult.CorruptedAudio,
+            classifyPlayerPrepareFailure("audio/mpeg", "audio/mpeg", hasDecoder)
+        )
+        assertEquals(
+            AudioProbeResult.CorruptedAudio,
+            classifyPlayerPrepareFailure("audio/raw", "audio/x-wav", hasDecoder)
+        )
+        assertEquals(
+            AudioProbeResult.UnsupportedFormat,
+            classifyPlayerPrepareFailure(null, "video/mp4", hasDecoder)
+        )
+        assertEquals(
+            AudioProbeResult.UnsupportedFormat,
+            classifyPlayerPrepareFailure(null, "audio/x-ms-wma", hasDecoder)
+        )
+        assertEquals(
+            AudioProbeResult.CorruptedAudio,
+            classifyPlayerPrepareFailure(null, "audio/mpeg", hasDecoder)
+        )
     }
 }

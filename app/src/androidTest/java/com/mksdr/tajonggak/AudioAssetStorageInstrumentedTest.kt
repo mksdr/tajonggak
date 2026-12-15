@@ -200,6 +200,35 @@ class AudioAssetStorageInstrumentedTest {
     }
 
     @Test
+    fun deleteRestoresRoomAssetAndBellReferencesWhenFileDeletionFails() = runBlocking {
+        val failingFileStore = AudioFileStore(
+            baseDir = File(storageRoot, AUDIO_ASSETS_DIRECTORY),
+            deleteTargetFile = { AudioFileDeleteResult.Failed }
+        )
+        val failingAudioRepo = AudioAssetRepository(
+            audioAssetDao = db.audioAssets(),
+            bellDao = db.bells(),
+            transactionRunner = RoomDatabaseTransactionRunner(db),
+            fileStore = failingFileStore,
+            metadataProbe = AndroidAudioMetadataProbe()
+        )
+        val wavBytes = generatePcmWav(durationMillis = 800, sampleRate = 8_000)
+        val asset = (failingAudioRepo.import("삭제 복구 WAV") { ByteArrayInputStream(wavBytes) }
+            as AudioAssetResult.Success).value
+        val bell = bellRepo.add("종소리", 8, 0, emptySet(), audioAssetId = asset.id, volume = 55)
+
+        val result = failingAudioRepo.delete(asset.id)
+        assertEquals(AudioAssetResult.Failure(AudioAssetError.IoFailure), result)
+
+        reopenDb()
+        assertEquals(asset, audioRepo.find(asset.id))
+        val reloadedBell = checkNotNull(db.bells().find(bell.id))
+        assertEquals(asset.id, reloadedBell.audioAssetId)
+        assertEquals(55, reloadedBell.volume)
+        assertTrue(audioRepo.resolveReadableFile(asset) is AudioFileAvailability.Readable)
+    }
+
+    @Test
     fun orphanCleanupAndMissingFileDetectionWorkWithRealRoomAndStorage() = runBlocking {
         val wavBytes = generatePcmWav(durationMillis = 800, sampleRate = 8_000)
         val asset = (audioRepo.import("정상 WAV") { ByteArrayInputStream(wavBytes) }

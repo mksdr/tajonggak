@@ -204,8 +204,28 @@ internal class BellRepository(
         hour: Int,
         minute: Int,
         days: Set<DayOfWeek>,
+        audioAssetId: Long?
+    ): BellUpdate? = change {
+        val current = dao.find(id) ?: return@change null
+        updateLocked(
+            current = current,
+            name = name,
+            hour = hour,
+            minute = minute,
+            days = days,
+            audioAssetId = audioAssetId,
+            volume = current.volume
+        )
+    }
+
+    suspend fun update(
+        id: Long,
+        name: String,
+        hour: Int,
+        minute: Int,
+        days: Set<DayOfWeek>,
         audioAssetId: Long?,
-        volume: Int = DEFAULT_BELL_VOLUME
+        volume: Int
     ): BellUpdate? {
         requireValidBellVolume(volume)
         return change {

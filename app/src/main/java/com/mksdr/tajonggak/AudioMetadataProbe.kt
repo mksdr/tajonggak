@@ -1,5 +1,6 @@
 package com.mksdr.tajonggak
 
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -12,6 +13,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+
+private const val MIME_AUDIO_RAW = "audio/raw"
 
 internal sealed interface AudioProbeResult {
     data class Valid(
@@ -34,8 +37,45 @@ internal fun normalizeAudioMimeType(raw: String?): String? =
         ?.trim()
         ?.takeIf { it.isNotEmpty() }
 
+internal fun hasPlatformAudioDecoder(mimeType: String): Boolean {
+    val normalized = normalizeAudioMimeType(mimeType) ?: return false
+    if (normalized == MIME_AUDIO_RAW) return true
+    return try {
+        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+            !info.isEncoder && info.supportedTypes.any { it.equals(normalized, ignoreCase = true) }
+        }
+    } catch (_: Throwable) {
+        true
+    }
+}
+
+internal fun classifyPlayerPrepareFailure(
+    audioTrackMime: String?,
+    containerMime: String?,
+    hasDecoderForMime: (String) -> Boolean = ::hasPlatformAudioDecoder
+): AudioProbeResult {
+    val trackMime = normalizeAudioMimeType(audioTrackMime)
+    if (trackMime != null) {
+        return if (hasDecoderForMime(trackMime)) {
+            AudioProbeResult.CorruptedAudio
+        } else {
+            AudioProbeResult.UnsupportedFormat
+        }
+    }
+    val fallbackMime = normalizeAudioMimeType(containerMime)
+    if (fallbackMime != null && fallbackMime.startsWith("audio/")) {
+        return if (hasDecoderForMime(fallbackMime)) {
+            AudioProbeResult.CorruptedAudio
+        } else {
+            AudioProbeResult.UnsupportedFormat
+        }
+    }
+    return AudioProbeResult.UnsupportedFormat
+}
+
 internal class AndroidAudioMetadataProbe(
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val hasDecoderForMime: (String) -> Boolean = ::hasPlatformAudioDecoder
 ) : AudioMetadataProbe {
 
     override suspend fun probe(file: File): AudioProbeResult = withContext(ioDispatcher) {
@@ -44,7 +84,6 @@ internal class AndroidAudioMetadataProbe(
             return@withContext AudioProbeResult.CorruptedAudio
         }
 
-        var retrieverOpened = false
         var retrieverHasAudio = false
         var retrieverHasVideo = false
         var retrieverDurationMillis: Long? = null
@@ -55,7 +94,6 @@ internal class AndroidAudioMetadataProbe(
             FileInputStream(file).use { input ->
                 retriever.setDataSource(input.fd)
             }
-            retrieverOpened = true
             retrieverHasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
                 ?.equals("yes", ignoreCase = true) == true
             retrieverHasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO)
@@ -81,7 +119,6 @@ internal class AndroidAudioMetadataProbe(
             return@withContext AudioProbeResult.UnsupportedFormat
         }
 
-        var extractorOpened = false
         var audioTrackMime: String? = null
         var hasVideoTrack = false
         var extractorDurationMillis: Long? = null
@@ -91,7 +128,6 @@ internal class AndroidAudioMetadataProbe(
             FileInputStream(file).use { input ->
                 extractor.setDataSource(input.fd)
             }
-            extractorOpened = true
             val trackCount = extractor.trackCount
             for (index in 0 until trackCount) {
                 val format = extractor.getTrackFormat(index)
@@ -143,11 +179,11 @@ internal class AndroidAudioMetadataProbe(
                 playerDurationMillis = preparedDuration
             }
         } catch (_: Exception) {
-            return@withContext if (retrieverOpened || extractorOpened) {
-                AudioProbeResult.CorruptedAudio
-            } else {
-                AudioProbeResult.UnsupportedFormat
-            }
+            return@withContext classifyPlayerPrepareFailure(
+                audioTrackMime = audioTrackMime,
+                containerMime = retrieverMimeType,
+                hasDecoderForMime = hasDecoderForMime
+            )
         } finally {
             try {
                 player.release()

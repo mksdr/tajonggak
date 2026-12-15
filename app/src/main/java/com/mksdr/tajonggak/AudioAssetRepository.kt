@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -128,7 +129,21 @@ internal class AudioAssetRepository(
                 }
 
                 currentCoroutineContext().ensureActive()
-                val probe = metadataProbe.probe(session.tempFile)
+                val probe = try {
+                    metadataProbe.probe(session.tempFile)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: IOException) {
+                    return@withContext AudioAssetResult.Failure(mapStorageError(error))
+                } catch (error: Exception) {
+                    return@withContext AudioAssetResult.Failure(
+                        if (isInsufficientStorageError(error)) {
+                            AudioAssetError.InsufficientStorage
+                        } else {
+                            AudioAssetError.CorruptedAudio
+                        }
+                    )
+                }
                 val metadata = when (probe) {
                     is AudioProbeResult.Valid -> probe
                     AudioProbeResult.UnsupportedFormat ->
@@ -282,38 +297,108 @@ internal class AudioAssetRepository(
         bellDao.countByAudioAssetId(assetId)
     }
 
+    private data class PendingAssetDeletion(
+        val entity: AudioAssetEntity,
+        val referencingBellIds: List<Long>,
+        val clearedBellCount: Int
+    )
+
     suspend fun delete(assetId: Long): AudioAssetResult<AudioAssetDeletion> = mutationMutex.withLock {
-        withContext(ioDispatcher + NonCancellable) {
-            val deletion = try {
-                withBellLock {
-                    transactionRunner.runInTransaction {
-                        val existing = audioAssetDao.find(assetId)
-                            ?: return@runInTransaction null
-                        val clearedCount = bellDao.clearAudioAssetReference(assetId)
-                        val deletedRows = audioAssetDao.deleteById(assetId)
-                        if (deletedRows <= 0) {
-                            return@runInTransaction null
+        withContext(ioDispatcher) {
+            currentCoroutineContext().ensureActive()
+            withBellLock {
+                currentCoroutineContext().ensureActive()
+                val existing = try {
+                    audioAssetDao.find(assetId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    return@withBellLock AudioAssetResult.Failure(mapDatabaseError(error))
+                } ?: return@withBellLock AudioAssetResult.Failure(AudioAssetError.AssetNotFound)
+
+                currentCoroutineContext().ensureActive()
+                fileStore.acquireActiveFile(existing.storageKey)
+                try {
+                    currentCoroutineContext().ensureActive()
+                    var capturedPending: PendingAssetDeletion? = null
+                    val pending = try {
+                        transactionRunner.runInTransaction {
+                            val current = audioAssetDao.find(assetId)
+                                ?: return@runInTransaction null
+                            val referencingIds = bellDao.findByAudioAssetId(assetId).map { it.id }
+                            val clearedCount = bellDao.clearAudioAssetReference(assetId)
+                            val deletedRows = audioAssetDao.deleteById(assetId)
+                            if (deletedRows <= 0) {
+                                return@runInTransaction null
+                            }
+                            PendingAssetDeletion(
+                                entity = current,
+                                referencingBellIds = referencingIds,
+                                clearedBellCount = clearedCount
+                            ).also { capturedPending = it }
                         }
-                        AudioAssetDeletion(
-                            asset = existing.toModel(),
-                            clearedBellCount = clearedCount
-                        )
+                    } catch (cancelled: CancellationException) {
+                        val committedSnapshot = capturedPending
+                        if (committedSnapshot != null) {
+                            withContext(NonCancellable) {
+                                if (audioAssetDao.find(assetId) == null) {
+                                    restoreDeletedAsset(committedSnapshot)
+                                }
+                            }
+                        }
+                        throw cancelled
+                    } catch (error: Exception) {
+                        return@withBellLock AudioAssetResult.Failure(mapDatabaseError(error))
+                    } ?: return@withBellLock AudioAssetResult.Failure(AudioAssetError.AssetNotFound)
+
+                    if (!currentCoroutineContext().isActive) {
+                        withContext(NonCancellable) {
+                            restoreDeletedAsset(pending)
+                        }
+                        currentCoroutineContext().ensureActive()
+                    }
+
+                    when (fileStore.deleteFile(pending.entity.storageKey)) {
+                        AudioFileDeleteResult.Deleted,
+                        AudioFileDeleteResult.AlreadyMissing -> {
+                            AudioAssetResult.Success(
+                                AudioAssetDeletion(
+                                    asset = pending.entity.toModel(),
+                                    clearedBellCount = pending.clearedBellCount
+                                )
+                            )
+                        }
+                        AudioFileDeleteResult.Failed -> {
+                            withContext(NonCancellable) {
+                                restoreDeletedAsset(pending)
+                            }
+                            AudioAssetResult.Failure(AudioAssetError.IoFailure)
+                        }
+                    }
+                } finally {
+                    withContext(NonCancellable) {
+                        fileStore.releaseActiveFile(existing.storageKey)
                     }
                 }
-            } catch (error: Exception) {
-                return@withContext AudioAssetResult.Failure(
-                    if (isInsufficientStorageError(error)) {
-                        AudioAssetError.InsufficientStorage
-                    } else {
-                        AudioAssetError.DatabaseFailure
-                    }
-                )
-            } ?: return@withContext AudioAssetResult.Failure(AudioAssetError.AssetNotFound)
+            }
+        }
+    }
 
-            // Delete internal file only after DB transaction has committed.
-            // Missing files (e.g. after cloud backup restore) are ignored cleanly.
-            fileStore.deleteFile(deletion.asset.storageKey)
-            AudioAssetResult.Success(deletion)
+    private suspend fun restoreDeletedAsset(pending: PendingAssetDeletion) {
+        try {
+            transactionRunner.runInTransaction {
+                if (audioAssetDao.find(pending.entity.id) == null) {
+                    audioAssetDao.insert(pending.entity)
+                }
+                for (bellId in pending.referencingBellIds) {
+                    val bell = bellDao.find(bellId) ?: continue
+                    if (bell.audioAssetId == null) {
+                        bellDao.update(bell.copy(audioAssetId = pending.entity.id))
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Best-effort compensation; caller still receives failure or cancellation.
         }
     }
 
@@ -435,5 +520,12 @@ internal class AudioAssetRepository(
             AudioAssetError.InsufficientStorage
         } else {
             AudioAssetError.IoFailure
+        }
+
+    private fun mapDatabaseError(error: Throwable): AudioAssetError =
+        if (isInsufficientStorageError(error)) {
+            AudioAssetError.InsufficientStorage
+        } else {
+            AudioAssetError.DatabaseFailure
         }
 }
