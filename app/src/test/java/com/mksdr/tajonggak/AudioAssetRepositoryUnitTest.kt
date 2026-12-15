@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
@@ -636,7 +637,16 @@ class AudioAssetRepositoryUnitTest {
 
     @Test
     fun deleteAbortsBeforeMutationWhenCancelledWhileWaitingForLock() = runBlocking {
-        val sharedLock = Mutex()
+        val delegate = Mutex()
+        val reachedBellLock = CompletableDeferred<Unit>()
+        val sharedLock = object : Mutex by delegate {
+            override suspend fun lock(owner: Any?) {
+                if (delegate.isLocked) {
+                    reachedBellLock.complete(Unit)
+                }
+                delegate.lock(owner)
+            }
+        }
         val lockedRepo = AudioAssetRepository(
             audioAssetDao = audioAssetDao,
             bellDao = bellDao,
@@ -644,19 +654,23 @@ class AudioAssetRepositoryUnitTest {
             fileStore = fileStore,
             metadataProbe = probe,
             bellMutationLock = sharedLock,
+            ioDispatcher = Dispatchers.Unconfined,
             nowMillis = { nowEpochMillis }
         )
         val asset = (lockedRepo.import("취소 대상 음원") { ByteArrayInputStream(byteArrayOf(1, 2, 3)) }
             as AudioAssetResult.Success).value
         val bell = bellRepository.add("아침", 8, 0, emptySet(), audioAssetId = asset.id, volume = 80)
 
-        // Hold bellMutationLock, start delete, then cancel before lock is released.
-        sharedLock.lock()
-        val deleteJob = async(Dispatchers.Default) {
+        // Hold bellMutationLock, run delete until it genuinely suspends on bellMutationLock, then cancel.
+        delegate.lock()
+        val deleteJob = async(start = CoroutineStart.UNDISPATCHED) {
             lockedRepo.delete(asset.id)
         }
+        assertTrue(reachedBellLock.isCompleted)
+        assertTrue(deleteJob.isActive)
+
         deleteJob.cancel()
-        sharedLock.unlock()
+        delegate.unlock()
 
         var cancelled = false
         try {
