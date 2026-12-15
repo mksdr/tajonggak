@@ -3,9 +3,21 @@ package com.mksdr.tajonggak
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 internal const val SYSTEM_DEFAULT_AUDIO_LABEL = "시스템 기본 알람음"
-internal const val SYSTEM_DEFAULT_AUDIO_SUMMARY = "시스템 기본 알람음 · 5초"
+
+internal val SYSTEM_DEFAULT_DURATION_LABEL: String =
+    if (DEFAULT_PLAYBACK_DURATION_MILLIS % 1_000L == 0L && DEFAULT_PLAYBACK_DURATION_MILLIS < 60_000L) {
+        "${DEFAULT_PLAYBACK_DURATION_MILLIS / 1_000L}초"
+    } else {
+        formatAudioDurationKorean(DEFAULT_PLAYBACK_DURATION_MILLIS)
+    }
+
+internal val SYSTEM_DEFAULT_AUDIO_SUMMARY: String =
+    "$SYSTEM_DEFAULT_AUDIO_LABEL · $SYSTEM_DEFAULT_DURATION_LABEL"
 
 internal enum class AppDestination {
     BELL_LIST,
@@ -57,10 +69,13 @@ internal data class AudioEditorSession(
     val initialStartOffsetMillis: Long,
     val initialPlaybackDurationMillis: Long,
     val assignToBellOnSave: Boolean = false,
-    val isFileMissing: Boolean = false
+    val unavailableFileState: AudioFileAvailability? = null
 ) {
     val isNewImport: Boolean
         get() = assetId == null
+
+    val isFileUnavailable: Boolean
+        get() = unavailableFileState != null && unavailableFileState !is AudioFileAvailability.Readable
 }
 
 internal data class PendingBellAudioSelection(
@@ -125,7 +140,58 @@ internal fun suggestAudioNameFromDisplayName(rawDisplayName: String?): String {
     return withoutExtension.ifEmpty { DEFAULT_IMPORTED_AUDIO_NAME }
 }
 
-internal fun queryAudioDisplayName(context: Context, uri: Uri): String {
+internal fun AudioFileAvailability.toPreviewErrorMessage(): String? = when (this) {
+    is AudioFileAvailability.Readable -> null
+    AudioFileAvailability.Missing ->
+        "저장된 오디오 파일을 찾을 수 없어 미리 듣기를 할 수 없습니다."
+    AudioFileAvailability.UnreadableOrCorrupted ->
+        "저장된 오디오 파일이 손상되었거나 읽을 수 없어 미리 듣기를 할 수 없습니다."
+    AudioFileAvailability.InvalidStorageKey ->
+        "저장된 음원 경로가 올바르지 않아 미리 듣기를 할 수 없습니다."
+}
+
+internal fun AudioFileAvailability.toLibraryWarningMessage(): String? = when (this) {
+    is AudioFileAvailability.Readable -> null
+    AudioFileAvailability.Missing ->
+        "음원 파일이 유실되었습니다. 미리 듣기를 할 수 없으며 예약 재생 시 시스템 기본 알람음으로 대체됩니다."
+    AudioFileAvailability.UnreadableOrCorrupted ->
+        "음원 파일이 손상되었거나 읽을 수 없습니다. 미리 듣기를 할 수 없으며 예약 재생 시 시스템 기본 알람음으로 대체됩니다."
+    AudioFileAvailability.InvalidStorageKey ->
+        "음원 파일 경로가 올바르지 않습니다. 미리 듣기를 할 수 없으며 예약 재생 시 시스템 기본 알람음으로 대체됩니다."
+}
+
+internal fun AudioFileAvailability.toEditorWarningMessage(): String? = when (this) {
+    is AudioFileAvailability.Readable -> null
+    AudioFileAvailability.Missing ->
+        "저장된 오디오 파일을 찾을 수 없어 미리 듣기를 할 수 없습니다. 이름과 재생 구간은 수정할 수 있으며 예약 재생 시 시스템 기본 알람음으로 대체됩니다."
+    AudioFileAvailability.UnreadableOrCorrupted ->
+        "저장된 오디오 파일이 손상되었거나 읽을 수 없어 미리 듣기를 할 수 없습니다. 이름과 재생 구간은 수정할 수 있으며 예약 재생 시 시스템 기본 알람음으로 대체됩니다."
+    AudioFileAvailability.InvalidStorageKey ->
+        "저장된 음원 경로가 올바르지 않아 미리 듣기를 할 수 없습니다. 이름과 재생 구간은 수정할 수 있으며 예약 재생 시 시스템 기본 알람음으로 대체됩니다."
+}
+
+internal fun AudioFileAvailability.toBellCardWarningMessage(): String? = when (this) {
+    is AudioFileAvailability.Readable -> null
+    AudioFileAvailability.Missing ->
+        "음원 파일이 유실되어 예약 재생 시 시스템 기본 알람음으로 대체됩니다."
+    AudioFileAvailability.UnreadableOrCorrupted ->
+        "음원 파일이 손상되었거나 읽을 수 없어 예약 재생 시 시스템 기본 알람음으로 대체됩니다."
+    AudioFileAvailability.InvalidStorageKey ->
+        "음원 파일 경로가 올바르지 않아 예약 재생 시 시스템 기본 알람음으로 대체됩니다."
+}
+
+internal fun AudioFileAvailability.toBellEditorWarningMessage(): String? = when (this) {
+    is AudioFileAvailability.Readable -> null
+    AudioFileAvailability.Missing -> "음원 파일 유실 · 재생 시 기본 알람음 사용"
+    AudioFileAvailability.UnreadableOrCorrupted -> "음원 파일 손상 또는 읽기 불가 · 재생 시 기본 알람음 사용"
+    AudioFileAvailability.InvalidStorageKey -> "음원 경로 오류 · 재생 시 기본 알람음 사용"
+}
+
+internal suspend fun queryAudioDisplayName(
+    context: Context,
+    uri: Uri,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+): String = withContext(ioDispatcher) {
     val displayName = try {
         context.contentResolver.query(
             uri,
@@ -140,7 +206,7 @@ internal fun queryAudioDisplayName(context: Context, uri: Uri): String {
     } catch (_: Exception) {
         null
     }
-    return suggestAudioNameFromDisplayName(displayName ?: uri.lastPathSegment)
+    suggestAudioNameFromDisplayName(displayName ?: uri.lastPathSegment)
 }
 
 internal fun formatEditableSeconds(millis: Long): String {

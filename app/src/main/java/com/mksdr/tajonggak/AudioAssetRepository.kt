@@ -114,6 +114,62 @@ internal class AudioAssetRepository(
     suspend fun stageImport(
         suggestedName: String,
         source: AudioInputSource
+    ): AudioAssetResult<StagedAudioImport> = stageToSession(suggestedName, source)
+
+    suspend fun commitStagedImport(
+        staged: StagedAudioImport,
+        name: String,
+        startOffsetMillis: Long,
+        playbackDurationMillis: Long
+    ): AudioAssetResult<AudioAsset> {
+        val validName = when (val result = validateAudioAssetName(name)) {
+            is AudioAssetResult.Success -> result.value
+            is AudioAssetResult.Failure -> return result
+        }
+        val clip = when (
+            val result = validateAudioClip(
+                originalDurationMillis = staged.originalDurationMillis,
+                startOffsetMillis = startOffsetMillis,
+                playbackDurationMillis = playbackDurationMillis
+            )
+        ) {
+            is AudioAssetResult.Success -> result.value
+            is AudioAssetResult.Failure -> return result
+        }
+        return promoteAndInsert(staged, validName, clip)
+    }
+
+    suspend fun discardStagedImport(staged: StagedAudioImport) {
+        withContext(ioDispatcher + NonCancellable) {
+            fileStore.rollbackImport(staged.session)
+        }
+    }
+
+    suspend fun import(
+        name: String,
+        source: AudioInputSource
+    ): AudioAssetResult<AudioAsset> {
+        val validName = when (val result = validateAudioAssetName(name)) {
+            is AudioAssetResult.Success -> result.value
+            is AudioAssetResult.Failure -> return result
+        }
+        val staged = when (val stageResult = stageToSession(validName, source)) {
+            is AudioAssetResult.Success -> stageResult.value
+            is AudioAssetResult.Failure -> return stageResult
+        }
+        return try {
+            promoteAndInsert(staged, validName, staged.defaultClip)
+        } catch (cancelled: CancellationException) {
+            withContext(ioDispatcher + NonCancellable) {
+                fileStore.rollbackImport(staged.session)
+            }
+            throw cancelled
+        }
+    }
+
+    private suspend fun stageToSession(
+        suggestedName: String,
+        source: AudioInputSource
     ): AudioAssetResult<StagedAudioImport> = withContext(ioDispatcher) {
         currentCoroutineContext().ensureActive()
         val session = try {
@@ -203,220 +259,66 @@ internal class AudioAssetRepository(
         }
     }
 
-    suspend fun commitStagedImport(
+    private suspend fun promoteAndInsert(
         staged: StagedAudioImport,
-        name: String,
-        startOffsetMillis: Long,
-        playbackDurationMillis: Long
-    ): AudioAssetResult<AudioAsset> {
-        val validName = when (val result = validateAudioAssetName(name)) {
-            is AudioAssetResult.Success -> result.value
-            is AudioAssetResult.Failure -> return result
+        validName: String,
+        clip: AudioClip
+    ): AudioAssetResult<AudioAsset> = withContext(ioDispatcher) {
+        currentCoroutineContext().ensureActive()
+        val session = staged.session
+        if (session.closed || !session.tempFile.exists()) {
+            return@withContext AudioAssetResult.Failure(AudioAssetError.MissingFile)
         }
-        val clip = when (
-            val result = validateAudioClip(
-                originalDurationMillis = staged.originalDurationMillis,
-                startOffsetMillis = startOffsetMillis,
-                playbackDurationMillis = playbackDurationMillis
-            )
-        ) {
-            is AudioAssetResult.Success -> result.value
-            is AudioAssetResult.Failure -> return result
-        }
-        return withContext(ioDispatcher) {
-            currentCoroutineContext().ensureActive()
-            val session = staged.session
-            if (session.closed || !session.tempFile.exists()) {
-                return@withContext AudioAssetResult.Failure(AudioAssetError.MissingFile)
-            }
 
-            var committed = false
+        var committed = false
+        try {
             try {
-                try {
-                    fileStore.promoteToFinal(session)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    return@withContext AudioAssetResult.Failure(mapStorageError(error))
-                }
-
-                val timestamp = nowMillis()
-                val entity = AudioAssetEntity(
-                    name = validName,
-                    storageKey = session.storageKey,
-                    mimeType = staged.mimeType,
-                    originalDurationMillis = staged.originalDurationMillis,
-                    startOffsetMillis = clip.startOffsetMillis,
-                    playbackDurationMillis = clip.playbackDurationMillis,
-                    fileSizeBytes = staged.fileSizeBytes,
-                    createdAt = timestamp,
-                    updatedAt = timestamp
-                )
-
-                currentCoroutineContext().ensureActive()
-                val insertedId = try {
-                    audioAssetDao.insert(entity)
-                } catch (cancelled: CancellationException) {
-                    withContext(NonCancellable) {
-                        cleanupInsertedRowByStorageKey(session.storageKey)
-                    }
-                    throw cancelled
-                } catch (error: Exception) {
-                    return@withContext AudioAssetResult.Failure(
-                        if (isInsufficientStorageError(error)) {
-                            AudioAssetError.InsufficientStorage
-                        } else {
-                            AudioAssetError.DatabaseFailure
-                        }
-                    )
-                }
-
-                committed = true
-                AudioAssetResult.Success(entity.copy(id = insertedId).toModel())
-            } finally {
-                withContext(NonCancellable) {
-                    if (committed) {
-                        fileStore.finishImport(session)
-                    } else {
-                        fileStore.rollbackImport(session)
-                    }
-                }
-            }
-        }
-    }
-
-    suspend fun discardStagedImport(staged: StagedAudioImport) {
-        withContext(ioDispatcher + NonCancellable) {
-            fileStore.rollbackImport(staged.session)
-        }
-    }
-
-    suspend fun import(
-        name: String,
-        source: AudioInputSource
-    ): AudioAssetResult<AudioAsset> {
-        val validName = when (val result = validateAudioAssetName(name)) {
-            is AudioAssetResult.Success -> result.value
-            is AudioAssetResult.Failure -> return result
-        }
-
-        return withContext(ioDispatcher) {
-            currentCoroutineContext().ensureActive()
-            val session = try {
-                fileStore.beginImport()
+                fileStore.promoteToFinal(session)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 return@withContext AudioAssetResult.Failure(mapStorageError(error))
             }
 
-            var committed = false
-            try {
-                val inputStream = try {
-                    source.open()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    return@withContext AudioAssetResult.Failure(mapSourceOpenError(error))
-                } ?: return@withContext AudioAssetResult.Failure(AudioAssetError.SourceUnreadable)
+            val timestamp = nowMillis()
+            val entity = AudioAssetEntity(
+                name = validName,
+                storageKey = session.storageKey,
+                mimeType = staged.mimeType,
+                originalDurationMillis = staged.originalDurationMillis,
+                startOffsetMillis = clip.startOffsetMillis,
+                playbackDurationMillis = clip.playbackDurationMillis,
+                fileSizeBytes = staged.fileSizeBytes,
+                createdAt = timestamp,
+                updatedAt = timestamp
+            )
 
-                val fileSizeBytes = try {
-                    inputStream.use { stream ->
-                        fileStore.copyToTempFile(session, stream)
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: AudioSourceReadException) {
-                    return@withContext AudioAssetResult.Failure(AudioAssetError.SourceUnreadable)
-                } catch (error: AudioStorageWriteException) {
-                    return@withContext AudioAssetResult.Failure(mapStorageError(error))
-                } catch (error: IOException) {
-                    return@withContext AudioAssetResult.Failure(mapStorageError(error))
-                }
-
-                if (fileSizeBytes <= 0L) {
-                    return@withContext AudioAssetResult.Failure(AudioAssetError.CorruptedAudio)
-                }
-
-                currentCoroutineContext().ensureActive()
-                val probe = try {
-                    metadataProbe.probe(session.tempFile)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: IOException) {
-                    return@withContext AudioAssetResult.Failure(mapStorageError(error))
-                } catch (error: Exception) {
-                    return@withContext AudioAssetResult.Failure(
-                        if (isInsufficientStorageError(error)) {
-                            AudioAssetError.InsufficientStorage
-                        } else {
-                            AudioAssetError.CorruptedAudio
-                        }
-                    )
-                }
-                val metadata = when (probe) {
-                    is AudioProbeResult.Valid -> probe
-                    AudioProbeResult.UnsupportedFormat ->
-                        return@withContext AudioAssetResult.Failure(AudioAssetError.UnsupportedFormat)
-                    AudioProbeResult.CorruptedAudio ->
-                        return@withContext AudioAssetResult.Failure(AudioAssetError.CorruptedAudio)
-                }
-
-                val defaultClip = when (val clipResult = calculateDefaultAudioClip(metadata.durationMillis)) {
-                    is AudioAssetResult.Success -> clipResult.value
-                    is AudioAssetResult.Failure ->
-                        return@withContext AudioAssetResult.Failure(AudioAssetError.CorruptedAudio)
-                }
-
-                currentCoroutineContext().ensureActive()
-                try {
-                    fileStore.promoteToFinal(session)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    return@withContext AudioAssetResult.Failure(mapStorageError(error))
-                }
-
-                val timestamp = nowMillis()
-                val entity = AudioAssetEntity(
-                    name = validName,
-                    storageKey = session.storageKey,
-                    mimeType = normalizeAudioMimeType(metadata.mimeType),
-                    originalDurationMillis = metadata.durationMillis,
-                    startOffsetMillis = defaultClip.startOffsetMillis,
-                    playbackDurationMillis = defaultClip.playbackDurationMillis,
-                    fileSizeBytes = fileSizeBytes,
-                    createdAt = timestamp,
-                    updatedAt = timestamp
-                )
-
-                currentCoroutineContext().ensureActive()
-                val insertedId = try {
-                    audioAssetDao.insert(entity)
-                } catch (cancelled: CancellationException) {
-                    withContext(NonCancellable) {
-                        cleanupInsertedRowByStorageKey(session.storageKey)
-                    }
-                    throw cancelled
-                } catch (error: Exception) {
-                    return@withContext AudioAssetResult.Failure(
-                        if (isInsufficientStorageError(error)) {
-                            AudioAssetError.InsufficientStorage
-                        } else {
-                            AudioAssetError.DatabaseFailure
-                        }
-                    )
-                }
-
-                committed = true
-                AudioAssetResult.Success(entity.copy(id = insertedId).toModel())
-            } finally {
+            currentCoroutineContext().ensureActive()
+            val insertedId = try {
+                audioAssetDao.insert(entity)
+            } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) {
-                    if (committed) {
-                        fileStore.finishImport(session)
+                    cleanupInsertedRowByStorageKey(session.storageKey)
+                }
+                throw cancelled
+            } catch (error: Exception) {
+                return@withContext AudioAssetResult.Failure(
+                    if (isInsufficientStorageError(error)) {
+                        AudioAssetError.InsufficientStorage
                     } else {
-                        fileStore.rollbackImport(session)
+                        AudioAssetError.DatabaseFailure
                     }
+                )
+            }
+
+            committed = true
+            AudioAssetResult.Success(entity.copy(id = insertedId).toModel())
+        } finally {
+            withContext(NonCancellable) {
+                if (committed) {
+                    fileStore.finishImport(session)
+                } else {
+                    fileStore.rollbackImport(session)
                 }
             }
         }

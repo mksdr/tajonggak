@@ -55,7 +55,7 @@ class AudioScreensTest {
     @Test
     fun audioLibraryDisplaysEmptyStateThenListMissingStatusAndPreviewToggle() {
         var assets by mutableStateOf<List<AudioAsset>>(emptyList())
-        var missingIds by mutableStateOf<Set<Long>>(emptySet())
+        var unavailableAssets by mutableStateOf<Map<Long, AudioFileAvailability>>(emptyMap())
         var previewState by mutableStateOf(AudioPreviewUiState())
         var stopCalls = 0
         var importCalls = 0
@@ -66,7 +66,7 @@ class AudioScreensTest {
                     mode = AudioLibraryMode.MANAGE,
                     audioAssets = assets,
                     bells = emptyList(),
-                    missingAudioAssetIds = missingIds,
+                    unavailableAudioAssets = unavailableAssets,
                     selectedAudioAssetId = null,
                     previewUiState = previewState,
                     isImporting = false,
@@ -97,20 +97,29 @@ class AudioScreensTest {
         compose.onNodeWithText("새 음원 가져오기").performClick()
         assertEquals(1, importCalls)
 
-        // Populate list with one valid asset and one missing-file asset.
+        // Populate list with one valid asset, one missing-file asset, and one corrupted asset.
         val validAsset = sampleAsset(id = 1L, name = "학교 종소리", playbackDurationMillis = 12_500L)
         val missingAsset = sampleAsset(id = 2L, name = "유실된 음원", playbackDurationMillis = 5_000L)
+        val corruptedAsset = sampleAsset(id = 3L, name = "손상된 음원", playbackDurationMillis = 5_000L)
         compose.runOnIdle {
-            assets = listOf(validAsset, missingAsset)
-            missingIds = setOf(2L)
+            assets = listOf(validAsset, missingAsset, corruptedAsset)
+            unavailableAssets = mapOf(
+                2L to AudioFileAvailability.Missing,
+                3L to AudioFileAvailability.UnreadableOrCorrupted
+            )
         }
 
         compose.onNodeWithText("학교 종소리").assertIsDisplayed()
         compose.onNodeWithText("유실된 음원").assertIsDisplayed()
+        compose.onNodeWithText("손상된 음원").assertIsDisplayed()
         compose.onNodeWithText(
-            "음원 파일이 유실되었습니다. 미리 듣기를 할 수 없으며 예약 재생 시 시스템 기본 알람음으로 대체됩니다."
+            checkNotNull(AudioFileAvailability.Missing.toLibraryWarningMessage())
+        ).assertIsDisplayed()
+        compose.onNodeWithText(
+            checkNotNull(AudioFileAvailability.UnreadableOrCorrupted.toLibraryWarningMessage())
         ).assertIsDisplayed()
         compose.onNodeWithContentDescription("유실된 음원 미리 듣기").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("손상된 음원 미리 듣기").assertIsNotEnabled()
 
         // Toggle preview on valid asset -> changes to "중지" -> clicking stops preview.
         compose.onNodeWithContentDescription("학교 종소리 미리 듣기").assertIsEnabled().performClick()
@@ -239,7 +248,7 @@ class AudioScreensTest {
                 BellScreen(
                     bells = bells,
                     audioAssets = listOf(customAsset),
-                    missingAudioAssetIds = emptySet(),
+                    unavailableAudioAssets = emptyMap(),
                     audioUiState = AudioUiState(),
                     previewUiState = AudioPreviewUiState(),
                     needsAccess = false,
@@ -346,7 +355,7 @@ class AudioScreensTest {
                 BellScreen(
                     bells = bells,
                     audioAssets = listOf(asset),
-                    missingAudioAssetIds = emptySet(),
+                    unavailableAudioAssets = emptyMap(),
                     audioUiState = AudioUiState(),
                     previewUiState = AudioPreviewUiState(),
                     needsAccess = false,
@@ -406,7 +415,7 @@ class AudioScreensTest {
                 BellScreen(
                     bells = emptyList(),
                     audioAssets = listOf(asset),
-                    missingAudioAssetIds = emptySet(),
+                    unavailableAudioAssets = emptyMap(),
                     audioUiState = AudioUiState(editorSession = editorSession),
                     previewUiState = AudioPreviewUiState(),
                     needsAccess = false,

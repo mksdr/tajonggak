@@ -29,7 +29,7 @@
 ### 오디오 파일 내부 저장 및 백업 정책
 
 - **내부 전용 복사본 저장**: SAF로 선택한 파일은 외부 파일명·확장자에 의존하지 않는 안전한 UUID 기반 내부 키(`files/audio_assets/asset_<uuid>.audio`)로 스트리밍 복사되며, 복사 및 검증(`MediaMetadataRetriever`·`MediaExtractor`·`MediaPlayer`·`MediaCodecList`)을 통과한 파일만 최종 저장됩니다. 원본 외부 파일이 이동·삭제되거나 문서 권한이 만료되어도 내부 복사본으로 재생을 유지합니다.
-- **불완전 파일 정리**: 가져오기 중 취소·오류 또는 편집 취소 시 임시 파일(`.tmp`)을 즉시 삭제하며, 비정상 종료 등으로 남은 임시·고아 파일은 앱 시작 시 `AudioAssetRepository.cleanupOrphanFiles()`가 활성 가져오기 세션과 경합하지 않도록 정리합니다.
+- **불완전 파일 정리**: 가져오기 중 취소·오류 또는 편집 취소 시 임시 파일(`.tmp`)을 즉시 삭제하며, 비정상 종료 등으로 남은 임시·고아 파일은 메인 화면이 열릴 때(`BellViewModel` 초기화 시) `AudioAssetRepository.cleanupOrphanFiles()`가 활성 가져오기 세션과 경합하지 않도록 정리합니다.
 - **백업 정책 (`backup_rules.xml`, `data_extraction_rules.xml`)**:
   - **클라우드 백업(Auto Backup)**: 25MB 클라우드 백업 한도로 인해 `bells.db` 백업까지 실패하지 않도록 `files/audio_assets/` 디렉터리는 클라우드 백업에서 제외합니다. 클라우드 백업에서 복원한 직후에는 음원 목록 메타데이터는 남되 실제 오디오 파일이 비어 있을 수 있으며, 이 경우 UI에 파일 유실 상태를 표시하고 예약 재생 시 시스템 기본 알람음으로 자동 대체합니다.
   - **기기 간 전송(Device-to-Device Transfer)**: `audio_assets/`를 포함해 전송하도록 구성해 두었습니다(실제 전송 동작은 Android 기기 이전 도구 및 기기 환경에 따라 달라질 수 있습니다).

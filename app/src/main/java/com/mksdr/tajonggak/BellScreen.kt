@@ -156,7 +156,7 @@ fun BellScreen(
     BellScreen(
         bells = bells,
         audioAssets = emptyList(),
-        missingAudioAssetIds = emptySet(),
+        unavailableAudioAssets = emptyMap(),
         audioUiState = AudioUiState(),
         previewUiState = AudioPreviewUiState(),
         needsAccess = needsAccess,
@@ -187,7 +187,7 @@ fun BellScreen(
 internal fun BellScreen(
     bells: List<BellItem>,
     audioAssets: List<AudioAsset>,
-    missingAudioAssetIds: Set<Long>,
+    unavailableAudioAssets: Map<Long, AudioFileAvailability>,
     audioUiState: AudioUiState,
     previewUiState: AudioPreviewUiState,
     needsAccess: Boolean,
@@ -255,7 +255,7 @@ internal fun BellScreen(
                 mode = if (isPickerMode) AudioLibraryMode.PICKER else AudioLibraryMode.MANAGE,
                 audioAssets = audioAssets,
                 bells = bells,
-                missingAudioAssetIds = missingAudioAssetIds,
+                unavailableAudioAssets = unavailableAudioAssets,
                 selectedAudioAssetId = if (isPickerMode) editorDraft?.audioAssetId else null,
                 previewUiState = previewUiState,
                 isImporting = audioUiState.isImporting,
@@ -279,7 +279,7 @@ internal fun BellScreen(
             BellListContent(
                 bells = bells,
                 assetsById = assetsById,
-                missingAudioAssetIds = missingAudioAssetIds,
+                unavailableAudioAssets = unavailableAudioAssets,
                 audioErrorMessage = if (editorDraft == null) audioUiState.errorMessage else null,
                 permissionModel = permissionModel,
                 onOpenAudioLibrary = {
@@ -320,7 +320,7 @@ internal fun BellScreen(
                 BellEditorDialog(
                     draft = currentDraft,
                     assetsById = assetsById,
-                    missingAudioAssetIds = missingAudioAssetIds,
+                    unavailableAudioAssets = unavailableAudioAssets,
                     isImportingAudio = audioUiState.isImporting,
                     audioErrorMessage = audioUiState.errorMessage,
                     onUpdateDraft = { transform ->
@@ -385,7 +385,7 @@ internal fun BellScreen(
 private fun BellListContent(
     bells: List<BellItem>,
     assetsById: Map<Long, AudioAsset>,
-    missingAudioAssetIds: Set<Long>,
+    unavailableAudioAssets: Map<Long, AudioFileAvailability>,
     audioErrorMessage: String?,
     permissionModel: ExactAlarmPermissionModel,
     onOpenAudioLibrary: () -> Unit,
@@ -544,7 +544,9 @@ private fun BellListContent(
                 items(bells, key = { it.id }) { bell ->
                     val audioSummary = formatBellAudioSummary(bell.audioAssetId, assetsById)
                     val volumeSummary = formatBellVolumeSummary(bell.volume)
-                    val isAudioMissing = bell.audioAssetId != null && bell.audioAssetId in missingAudioAssetIds
+                    val audioWarning = bell.audioAssetId
+                        ?.let { unavailableAudioAssets[it] }
+                        ?.toBellCardWarningMessage()
                     Card(
                         onClick = { onStartEditBell(bell) },
                         modifier = Modifier.fillMaxWidth()
@@ -592,9 +594,9 @@ private fun BellListContent(
                                     modifier = Modifier.semantics { contentDescription = bell.name }
                                 )
                             }
-                            if (isAudioMissing) {
+                            if (audioWarning != null) {
                                 Text(
-                                    text = "음원 파일이 유실되어 예약 재생 시 시스템 기본 알람음으로 대체됩니다.",
+                                    text = audioWarning,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.error,
                                     modifier = Modifier.padding(top = 4.dp)
@@ -663,7 +665,7 @@ private fun BellListContent(
 private fun BellEditorDialog(
     draft: BellEditorDraft,
     assetsById: Map<Long, AudioAsset>,
-    missingAudioAssetIds: Set<Long>,
+    unavailableAudioAssets: Map<Long, AudioFileAvailability>,
     isImportingAudio: Boolean,
     audioErrorMessage: String?,
     onUpdateDraft: ((BellEditorDraft) -> BellEditorDraft) -> Unit,
@@ -694,7 +696,9 @@ private fun BellEditorDialog(
     }
 
     val selectedAudioSummary = formatBellAudioSummary(draft.audioAssetId, assetsById)
-    val isSelectedAudioMissing = draft.audioAssetId != null && draft.audioAssetId in missingAudioAssetIds
+    val selectedAudioWarning = draft.audioAssetId
+        ?.let { unavailableAudioAssets[it] }
+        ?.toBellEditorWarningMessage()
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
@@ -780,9 +784,9 @@ private fun BellEditorDialog(
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                if (isSelectedAudioMissing) {
+                                if (selectedAudioWarning != null) {
                                     Text(
-                                        text = "음원 파일 유실 · 재생 시 기본 알람음 사용",
+                                        text = selectedAudioWarning,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.error
                                     )

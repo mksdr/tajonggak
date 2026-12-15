@@ -185,4 +185,30 @@ class AudioUiSupportTest {
             assertTrue("Expected non-blank message for $error", message.isNotBlank())
         }
     }
+
+    @Test
+    fun systemDefaultSummaryDerivesFromConstantAndAvailabilityMessagesAreDistinct() {
+        assertEquals("5초", SYSTEM_DEFAULT_DURATION_LABEL)
+        assertEquals("시스템 기본 알람음 · 5초", SYSTEM_DEFAULT_AUDIO_SUMMARY)
+
+        val readable = AudioFileAvailability.Readable(java.io.File("ok.audio"), 128L)
+        assertNull(readable.toPreviewErrorMessage())
+        assertNull(readable.toLibraryWarningMessage())
+        assertNull(readable.toEditorWarningMessage())
+        assertNull(readable.toBellCardWarningMessage())
+        assertNull(readable.toBellEditorWarningMessage())
+
+        val unavailableStates = listOf(
+            AudioFileAvailability.Missing,
+            AudioFileAvailability.UnreadableOrCorrupted,
+            AudioFileAvailability.InvalidStorageKey
+        )
+        val previewMessages = unavailableStates.mapNotNull { it.toPreviewErrorMessage() }
+        val libraryWarnings = unavailableStates.mapNotNull { it.toLibraryWarningMessage() }
+        assertEquals(3, previewMessages.distinct().size)
+        assertEquals(3, libraryWarnings.distinct().size)
+        assertTrue(AudioFileAvailability.Missing.toPreviewErrorMessage()?.contains("찾을 수 없어") == true)
+        assertTrue(AudioFileAvailability.UnreadableOrCorrupted.toPreviewErrorMessage()?.contains("손상되었거나") == true)
+        assertTrue(AudioFileAvailability.InvalidStorageKey.toPreviewErrorMessage()?.contains("경로") == true)
+    }
 }

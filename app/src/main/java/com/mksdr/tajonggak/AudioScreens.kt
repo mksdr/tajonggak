@@ -64,7 +64,7 @@ internal fun AudioLibraryScreen(
     mode: AudioLibraryMode,
     audioAssets: List<AudioAsset>,
     bells: List<BellItem>,
-    missingAudioAssetIds: Set<Long>,
+    unavailableAudioAssets: Map<Long, AudioFileAvailability>,
     selectedAudioAssetId: Long?,
     previewUiState: AudioPreviewUiState,
     isImporting: Boolean,
@@ -200,7 +200,7 @@ internal fun AudioLibraryScreen(
                                 }
                             }
                             Text(
-                                text = "5초 · 기기 기본 알람음을 사용합니다.",
+                                text = "$SYSTEM_DEFAULT_DURATION_LABEL · 기기 기본 알람음을 사용합니다.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(top = 4.dp)
@@ -215,7 +215,7 @@ internal fun AudioLibraryScreen(
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = "5초 · 기본 종소리 및 사용자 지정 음원 재생 불가 시 대체 음원으로 사용됩니다.",
+                                text = "$SYSTEM_DEFAULT_DURATION_LABEL · 기본 종소리 및 사용자 지정 음원 재생 불가 시 대체 음원으로 사용됩니다.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(top = 4.dp)
@@ -267,7 +267,8 @@ internal fun AudioLibraryScreen(
                 }
             } else {
                 items(audioAssets, key = { it.id }) { asset ->
-                    val isMissing = asset.id in missingAudioAssetIds
+                    val unavailableState = unavailableAudioAssets[asset.id]
+                        ?.takeUnless { it is AudioFileAvailability.Readable }
                     val isSelected = mode == AudioLibraryMode.PICKER && selectedAudioAssetId == asset.id
                     val isPreviewing = previewUiState.isActiveForAsset(asset.id)
                     val referencingCount = bells.count { it.audioAssetId == asset.id }
@@ -275,7 +276,7 @@ internal fun AudioLibraryScreen(
                     AudioAssetCard(
                         asset = asset,
                         mode = mode,
-                        isMissing = isMissing,
+                        unavailableState = unavailableState,
                         isSelected = isSelected,
                         isPreviewing = isPreviewing,
                         isPreparing = isPreviewing && previewUiState.state == AudioPreviewState.PREPARING,
@@ -381,7 +382,7 @@ internal fun AudioLibraryScreen(
 private fun AudioAssetCard(
     asset: AudioAsset,
     mode: AudioLibraryMode,
-    isMissing: Boolean,
+    unavailableState: AudioFileAvailability?,
     isSelected: Boolean,
     isPreviewing: Boolean,
     isPreparing: Boolean,
@@ -391,6 +392,8 @@ private fun AudioAssetCard(
     onEdit: () -> Unit,
     onRequestDelete: () -> Unit
 ) {
+    val isUnavailable = unavailableState != null
+    val warningMessage = unavailableState?.toLibraryWarningMessage()
     val cardColors = if (isSelected) {
         CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
     } else {
@@ -432,9 +435,9 @@ private fun AudioAssetCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 2.dp)
             )
-            if (isMissing) {
+            if (warningMessage != null) {
                 Text(
-                    text = "음원 파일이 유실되었습니다. 미리 듣기를 할 수 없으며 예약 재생 시 시스템 기본 알람음으로 대체됩니다.",
+                    text = warningMessage,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.padding(top = 6.dp)
@@ -465,7 +468,7 @@ private fun AudioAssetCard(
                 }
                 TextButton(
                     onClick = onTogglePreview,
-                    enabled = !isMissing || isPreviewing,
+                    enabled = !isUnavailable || isPreviewing,
                     modifier = Modifier
                         .defaultMinSize(minHeight = 48.dp)
                         .semantics {
@@ -646,9 +649,10 @@ internal fun AudioEditorScreen(
                 )
             }
 
-            if (session.isFileMissing) {
+            val editorFileWarning = session.unavailableFileState?.toEditorWarningMessage()
+            if (editorFileWarning != null) {
                 AudioBannerCard(
-                    message = "저장된 오디오 파일을 찾을 수 없어 미리 듣기를 할 수 없습니다. 이름과 재생 구간은 수정할 수 있으며 예약 재생 시 시스템 기본 알람음으로 대체됩니다.",
+                    message = editorFileWarning,
                     isError = true,
                     onDismiss = null
                 )
@@ -929,7 +933,7 @@ internal fun AudioEditorScreen(
                                         onPreviewClip(clip.startOffsetMillis, clip.playbackDurationMillis)
                                     }
                                 },
-                                enabled = validation.canPreview && !session.isFileMissing && !isSaving,
+                                enabled = validation.canPreview && !session.isFileUnavailable && !isSaving,
                                 modifier = Modifier
                                     .defaultMinSize(minHeight = 48.dp)
                                     .semantics { contentDescription = "설정 구간 미리 듣기" }

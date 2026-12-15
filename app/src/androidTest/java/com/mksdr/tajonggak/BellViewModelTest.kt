@@ -1,6 +1,8 @@
 package com.mksdr.tajonggak
 
 import android.app.Application
+import android.net.Uri
+import android.os.Looper
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.room.Room
@@ -636,6 +638,8 @@ class BellViewModelTest {
             BellAudioPlayResult.PLAYED
         },
         coordinator: PlaybackCoordinator = PlaybackCoordinator(),
+        uriOpener: AudioUriOpener? = null,
+        resolveDisplayName: suspend (Uri) -> String = { uri -> queryAudioDisplayName(app, uri) },
         test: suspend BellViewModel.(AudioAssetRepository, AudioFileStore, PlaybackCoordinator) -> Unit
     ) = runBlocking {
         val storageRoot = File(app.cacheDir, "bell-vm-audio-test-${UUID.randomUUID()}").apply { mkdirs() }
@@ -657,6 +661,7 @@ class BellViewModelTest {
                         metadataProbe = object : AudioMetadataProbe {
                             override suspend fun probe(file: File): AudioProbeResult = probeResult()
                         },
+                        uriOpener = uriOpener,
                         bellMutationLock = lock
                     )
                     val bellRepo = BellRepository(
@@ -671,7 +676,8 @@ class BellViewModelTest {
                         state = SavedStateHandle(),
                         repository = bellRepo,
                         audioAssetsRepository = audioRepo,
-                        createPreviewPlayer = { scope -> AudioPreviewPlayer(previewPlayer, coordinator, scope) }
+                        createPreviewPlayer = { scope -> AudioPreviewPlayer(previewPlayer, coordinator, scope) },
+                        resolveDisplayName = resolveDisplayName
                     )
                     try {
                         model.finishActions()
@@ -744,13 +750,56 @@ class BellViewModelTest {
             assertEquals(2_000L, updated.startOffsetMillis)
             assertEquals(5_000L, updated.playbackDurationMillis)
 
-            // 4. Failed import reports Korean error and leaves no extra temp files.
+            // 4. Failed import reports exact unsupported-format Korean error and leaves no extra temp files.
             currentProbe = AudioProbeResult.UnsupportedFormat
             importAudioSource("지원불가") { ByteArrayInputStream(byteArrayOf(9, 9, 9)) }
             finishActions()
             assertNull(audioUiState.value.editorSession)
-            assertNotNull(audioUiState.value.errorMessage)
+            assertEquals(AudioAssetError.UnsupportedFormat.toKoreanMessage(), audioUiState.value.errorMessage)
             assertEquals(1, fileStore.listStoredFiles().size)
+        }
+    }
+
+    @Test
+    fun onAudioDocumentSelectedResolvesDisplayNameOffMainThreadAndCancelDuringSaveIsIgnored() {
+        var resolvedOffMainThread = false
+        val fakeUri = Uri.parse("content://com.mksdr.tajonggak.test/document/42")
+        withAudioViewModel(
+            uriOpener = AudioUriOpener { ByteArrayInputStream(byteArrayOf(10, 20, 30, 40)) },
+            resolveDisplayName = { uri ->
+                resolvedOffMainThread = Looper.myLooper() != Looper.getMainLooper()
+                assertEquals(fakeUri, uri)
+                "SAF 비동기 음원"
+            }
+        ) { audioRepo, _, _ ->
+            assertTrue(beginAudioPickerRequest(assignToBellOnSave = true))
+            onAudioDocumentSelected(fakeUri)
+            // Loading state activates immediately while display-name resolution runs on IO.
+            assertTrue(audioUiState.value.isImporting)
+            finishActions()
+
+            assertTrue("Expected display name resolution to run off the main thread", resolvedOffMainThread)
+            val stagedSession = checkNotNull(audioUiState.value.editorSession)
+            assertEquals("SAF 비동기 음원", stagedSession.initialName)
+            val stagedImport = checkNotNull(stagedSession.stagedImport)
+
+            // Start saving, then immediately invoke cancelAudioEditor() while save is in-flight.
+            saveAudioEditor(name = "저장 중 보호 음원", startOffsetMillis = 0L, playbackDurationMillis = 5_000L)
+            assertTrue(audioUiState.value.isSaving)
+            cancelAudioEditor()
+
+            // In-flight save must not be cleared or discarded by cancel.
+            assertTrue(audioUiState.value.isSaving)
+            assertNotNull(audioUiState.value.editorSession)
+            assertFalse(stagedImport.session.closed)
+
+            finishActions()
+
+            assertFalse(audioUiState.value.isSaving)
+            assertNull(audioUiState.value.editorSession)
+            val saved = audioRepo.getAll().single()
+            assertEquals("저장 중 보호 음원", saved.name)
+            assertTrue(audioRepo.resolveReadableFile(saved) is AudioFileAvailability.Readable)
         }
     }
 
@@ -871,20 +920,50 @@ class BellViewModelTest {
             assertNull(idle.target)
             assertEquals(2, player.cancelledCount.get())
 
-            // Delete physical file for assetA -> missing file detected and preview fails without fallback.
+            // Delete physical file for assetA -> Missing detected and preview fails without fallback.
             val readableA = audioRepo.resolveReadableFile(assetA) as AudioFileAvailability.Readable
             assertTrue(readableA.file.delete())
             refreshAudioFileAvailability()
             finishActions()
             assertTrue(assetA.id in missingAudioAssetIds.value)
+            assertEquals(AudioFileAvailability.Missing, unavailableAudioAssets.value[assetA.id])
 
             val playedCountBeforeMissing = player.playedSpecs.size
             startPreviewAsset(assetA.id)
             finishActions()
             val missingPreview = previewUiState.first { it.errorMessage != null }
-            assertTrue(missingPreview.displayErrorMessage?.contains("찾을 수 없어") == true)
+            assertEquals(
+                AudioFileAvailability.Missing.toPreviewErrorMessage(),
+                missingPreview.displayErrorMessage
+            )
             assertEquals(playedCountBeforeMissing, player.playedSpecs.size)
             assertTrue(player.playedSpecs.all { it.customFallback == BellAudioFallback.NONE })
+
+            // Truncate assetB to 0 bytes -> UnreadableOrCorrupted (distinct from Missing!).
+            val readableB = audioRepo.resolveReadableFile(assetB) as AudioFileAvailability.Readable
+            readableB.file.writeBytes(ByteArray(0))
+            refreshAudioFileAvailability()
+            finishActions()
+            assertFalse(assetB.id in missingAudioAssetIds.value)
+            assertEquals(AudioFileAvailability.UnreadableOrCorrupted, unavailableAudioAssets.value[assetB.id])
+
+            startPreviewAsset(assetB.id)
+            finishActions()
+            val corruptedPreview = previewUiState.first {
+                it.errorMessage == AudioFileAvailability.UnreadableOrCorrupted.toPreviewErrorMessage()
+            }
+            assertEquals(
+                AudioFileAvailability.UnreadableOrCorrupted.toPreviewErrorMessage(),
+                corruptedPreview.displayErrorMessage
+            )
+            assertFalse(assetB.id in missingAudioAssetIds.value)
+            assertEquals(playedCountBeforeMissing, player.playedSpecs.size)
+
+            // Restore readable bytes on assetB for scheduled-playback preemption check.
+            readableB.file.writeBytes(byteArrayOf(4, 5, 6))
+            refreshAudioFileAvailability()
+            finishActions()
+            assertNull(unavailableAudioAssets.value[assetB.id])
 
             // Scheduled playback blocks preview until finished.
             val scheduledEntered = CompletableDeferred<Unit>()

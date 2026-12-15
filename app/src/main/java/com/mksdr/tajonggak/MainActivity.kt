@@ -33,7 +33,7 @@ class MainActivity : ComponentActivity() {
                 }
                 val bells by viewModel.bells.collectAsStateWithLifecycle(initialValue = emptyList())
                 val audioAssets by viewModel.audioAssets.collectAsStateWithLifecycle(initialValue = emptyList())
-                val missingAudioAssetIds by viewModel.missingAudioAssetIds.collectAsStateWithLifecycle()
+                val unavailableAudioAssets by viewModel.unavailableAudioAssets.collectAsStateWithLifecycle()
                 val audioUiState by viewModel.audioUiState.collectAsStateWithLifecycle()
                 val previewUiState by viewModel.previewUiState.collectAsStateWithLifecycle(
                     initialValue = AudioPreviewUiState()
@@ -42,7 +42,7 @@ class MainActivity : ComponentActivity() {
                 BellScreen(
                     bells = bells,
                     audioAssets = audioAssets,
-                    missingAudioAssetIds = missingAudioAssetIds,
+                    unavailableAudioAssets = unavailableAudioAssets,
                     audioUiState = audioUiState,
                     previewUiState = previewUiState,
                     needsAccess = pendingIds.isNotEmpty(),

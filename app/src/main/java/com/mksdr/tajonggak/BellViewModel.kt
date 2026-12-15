@@ -7,6 +7,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import java.time.DayOfWeek
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -22,6 +23,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 class BellViewModel internal constructor(
     application: Application,
@@ -29,7 +31,8 @@ class BellViewModel internal constructor(
     private val repository: BellRepository,
     private val audioAssetsRepository: AudioAssetRepository? = null,
     createPreviewPlayer: ((CoroutineScope) -> AudioPreviewPlayer)? = null,
-    private val resolveDisplayName: (Uri) -> String = { uri -> queryAudioDisplayName(application, uri) }
+    private val resolveDisplayName: suspend (Uri) -> String = { uri -> queryAudioDisplayName(application, uri) },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : AndroidViewModel(application) {
     constructor(application: Application, state: SavedStateHandle) : this(
         application = application,
@@ -59,6 +62,10 @@ class BellViewModel internal constructor(
     val bells = repository.bells
     val pendingIds = state.getStateFlow("pendingIds", longArrayOf())
     val audioAssets: Flow<List<AudioAsset>> = audioAssetsRepository?.assets ?: emptyFlow()
+
+    private val _unavailableAudioAssets = MutableStateFlow<Map<Long, AudioFileAvailability>>(emptyMap())
+    internal val unavailableAudioAssets: StateFlow<Map<Long, AudioFileAvailability>> =
+        _unavailableAudioAssets.asStateFlow()
 
     private val _missingAudioAssetIds = MutableStateFlow<Set<Long>>(emptySet())
     val missingAudioAssetIds: StateFlow<Set<Long>> = _missingAudioAssetIds.asStateFlow()
@@ -103,7 +110,7 @@ class BellViewModel internal constructor(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    // Best-effort orphan file cleanup on startup.
+                    // Best-effort orphan file cleanup when main screen opens.
                 }
             }
             refreshAudioFileAvailability()
@@ -218,8 +225,8 @@ class BellViewModel internal constructor(
         val assignToBell = pendingImportAssignToBell
         pendingImportAssignToBell = false
         if (uri == null) return
-        val suggestedName = resolveDisplayName(uri)
         startStagedImport(assignToBellOnSave = assignToBell) { repo ->
+            val suggestedName = withContext(ioDispatcher) { resolveDisplayName(uri) }
             repo.stageImportFromUri(suggestedName, uri)
         }
     }
@@ -264,7 +271,7 @@ class BellViewModel internal constructor(
                                     initialStartOffsetMillis = staged.defaultClip.startOffsetMillis,
                                     initialPlaybackDurationMillis = staged.defaultClip.playbackDurationMillis,
                                     assignToBellOnSave = assignToBellOnSave,
-                                    isFileMissing = false
+                                    unavailableFileState = null
                                 )
                             )
                         }
@@ -304,7 +311,7 @@ class BellViewModel internal constructor(
             viewModelScope.launch { audioAssetsRepository.discardStagedImport(previousStaged) }
         }
         val sessionId = nextSessionId++
-        val initialMissing = asset.id in _missingAudioAssetIds.value
+        val initialUnavailable = _unavailableAudioAssets.value[asset.id]
         _audioUiState.update {
             it.copy(
                 errorMessage = null,
@@ -317,20 +324,19 @@ class BellViewModel internal constructor(
                     initialStartOffsetMillis = asset.startOffsetMillis,
                     initialPlaybackDurationMillis = asset.playbackDurationMillis,
                     assignToBellOnSave = false,
-                    isFileMissing = initialMissing
+                    unavailableFileState = initialUnavailable
                 )
             )
         }
         val repo = audioAssetsRepository ?: return
         viewModelScope.launch {
-            val available = repo.resolveReadableFile(asset) is AudioFileAvailability.Readable
-            _missingAudioAssetIds.update { ids ->
-                if (available) ids - asset.id else ids + asset.id
-            }
+            val availability = repo.resolveReadableFile(asset)
+            recordFileAvailability(asset.id, availability)
+            val unavailable = availability.takeUnless { it is AudioFileAvailability.Readable }
             _audioUiState.update { state ->
                 val session = state.editorSession
                 if (session != null && session.sessionId == sessionId) {
-                    state.copy(editorSession = session.copy(isFileMissing = !available))
+                    state.copy(editorSession = session.copy(unavailableFileState = unavailable))
                 } else {
                     state
                 }
@@ -364,7 +370,7 @@ class BellViewModel internal constructor(
                 when (val result = repo.commitStagedImport(staged, name, startOffsetMillis, playbackDurationMillis)) {
                     is AudioAssetResult.Success -> {
                         val saved = result.value
-                        _missingAudioAssetIds.update { it - saved.id }
+                        clearFileUnavailability(saved.id)
                         _audioUiState.update { state ->
                             state.copy(
                                 isSaving = false,
@@ -413,9 +419,11 @@ class BellViewModel internal constructor(
     }
 
     fun cancelAudioEditor() {
+        val current = _audioUiState.value
+        if (current.isSaving) return
         stopPreview()
-        val staged = _audioUiState.value.editorSession?.stagedImport
-        _audioUiState.update { it.copy(editorSession = null, isSaving = false, errorMessage = null) }
+        val staged = current.editorSession?.stagedImport
+        _audioUiState.update { it.copy(editorSession = null, errorMessage = null) }
         if (staged != null && audioAssetsRepository != null) {
             viewModelScope.launch { audioAssetsRepository.discardStagedImport(staged) }
         }
@@ -429,7 +437,7 @@ class BellViewModel internal constructor(
         viewModelScope.launch {
             when (val result = repo.delete(assetId)) {
                 is AudioAssetResult.Success -> {
-                    _missingAudioAssetIds.update { it - assetId }
+                    clearFileUnavailability(assetId)
                     _audioUiState.update { state ->
                         val closeEditor = state.editorSession?.assetId == assetId
                         state.copy(
@@ -460,7 +468,7 @@ class BellViewModel internal constructor(
             }
             when (val availability = repo.resolveReadableFile(asset)) {
                 is AudioFileAvailability.Readable -> {
-                    _missingAudioAssetIds.update { it - assetId }
+                    clearFileUnavailability(assetId)
                     activePreviewTarget.value = PreviewTarget.Asset(assetId)
                     previewErrorMessage.value = null
                     player.play(
@@ -471,10 +479,10 @@ class BellViewModel internal constructor(
                     )
                 }
                 else -> {
-                    _missingAudioAssetIds.update { it + assetId }
+                    recordFileAvailability(assetId, availability)
                     player.stop()
                     activePreviewTarget.value = PreviewTarget.Asset(assetId)
-                    previewErrorMessage.value = "저장된 오디오 파일을 찾을 수 없어 미리 듣기를 할 수 없습니다."
+                    previewErrorMessage.value = availability.toPreviewErrorMessage()
                 }
             }
         }
@@ -511,22 +519,22 @@ class BellViewModel internal constructor(
                 val assetId = session.assetId ?: return@launch
                 when (val availability = repo.resolveReadableFileById(assetId)) {
                     is AudioFileAvailability.Readable -> {
-                        _missingAudioAssetIds.update { it - assetId }
+                        clearFileUnavailability(assetId)
                         availability.file
                     }
                     else -> {
-                        _missingAudioAssetIds.update { it + assetId }
+                        recordFileAvailability(assetId, availability)
                         _audioUiState.update { state ->
                             val current = state.editorSession
                             if (current != null && current.sessionId == session.sessionId) {
-                                state.copy(editorSession = current.copy(isFileMissing = true))
+                                state.copy(editorSession = current.copy(unavailableFileState = availability))
                             } else {
                                 state
                             }
                         }
                         player.stop()
                         activePreviewTarget.value = PreviewTarget.Editor
-                        previewErrorMessage.value = "저장된 오디오 파일을 찾을 수 없어 미리 듣기를 할 수 없습니다."
+                        previewErrorMessage.value = availability.toPreviewErrorMessage()
                         return@launch
                     }
                 }
@@ -580,12 +588,18 @@ class BellViewModel internal constructor(
         availabilityRefreshJob = viewModelScope.launch {
             try {
                 val assets = repo.getAll()
+                val unavailable = LinkedHashMap<Long, AudioFileAvailability>()
                 val missing = LinkedHashSet<Long>()
                 for (asset in assets) {
-                    if (repo.resolveReadableFile(asset) !is AudioFileAvailability.Readable) {
-                        missing += asset.id
+                    val availability = repo.resolveReadableFile(asset)
+                    if (availability !is AudioFileAvailability.Readable) {
+                        unavailable[asset.id] = availability
+                        if (availability == AudioFileAvailability.Missing) {
+                            missing += asset.id
+                        }
                     }
                 }
+                _unavailableAudioAssets.value = unavailable
                 _missingAudioAssetIds.value = missing
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -595,13 +609,29 @@ class BellViewModel internal constructor(
         }
     }
 
+    private fun recordFileAvailability(assetId: Long, availability: AudioFileAvailability) {
+        if (availability is AudioFileAvailability.Readable) {
+            clearFileUnavailability(assetId)
+            return
+        }
+        _unavailableAudioAssets.update { it + (assetId to availability) }
+        _missingAudioAssetIds.update { ids ->
+            if (availability == AudioFileAvailability.Missing) ids + assetId else ids - assetId
+        }
+    }
+
+    private fun clearFileUnavailability(assetId: Long) {
+        _unavailableAudioAssets.update { it - assetId }
+        _missingAudioAssetIds.update { it - assetId }
+    }
+
     override fun onCleared() {
         activeImportJob?.cancel()
         stopPreview()
         val staged = _audioUiState.value.editorSession?.stagedImport
         val repo = audioAssetsRepository
         if (staged != null && repo != null) {
-            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            CoroutineScope(SupervisorJob() + ioDispatcher).launch {
                 repo.discardStagedImport(staged)
             }
         }
