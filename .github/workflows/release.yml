@@ -44,7 +44,6 @@ jobs:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
-          permission-issues: write
           permission-pull-requests: write
 
       - name: Check published and pending versions
@@ -62,8 +61,8 @@ jobs:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
-          permission-issues: write
-          permission-pull-requests: read
+          # Release Please comments on and relabels the merged PR after creating the draft.
+          permission-pull-requests: write
           permission-workflows: write
 
       - name: Run Release Please
