@@ -15,31 +15,145 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-private const val DELIVERY_WINDOW_MILLIS = 60_000L
+internal const val DELIVERY_WINDOW_MILLIS = 60_000L
+internal const val HANDOFF_TIMEOUT_MILLIS = 15_000L
 
 internal data class BellUpdate(val bell: BellItem, val rescheduled: Boolean)
 
 internal data class ReconcileResult(
     val blockedIds: List<Long>,
-    val newlyBlockedIds: List<Long>
+    val newlyBlockedIds: List<Long>,
+    val deferredInWindowIds: List<Long> = emptyList()
 )
+
+internal sealed interface DeliveryInspection {
+    data object NotCurrent : DeliveryInspection
+    data class Early(val triggerAtMillis: Long) : DeliveryInspection
+    data class Expired(val triggerAtMillis: Long) : DeliveryInspection
+    data class Playable(val triggerAtMillis: Long) : DeliveryInspection
+}
+
+internal enum class ConsumeOutcome {
+    PLAYABLE,
+    NOT_CURRENT,
+    EARLY_REARMED,
+    EXPIRED_RETIRED
+}
+
+internal sealed interface HandoffStart {
+    data object NotCurrent : HandoffStart
+    data object AlreadyInFlight : HandoffStart
+    data class Acquired(val token: Long) : HandoffStart
+}
 
 internal class BellRepository(
     private val dao: BellDao,
     private val alarms: AlarmScheduler,
-    private val now: () -> ZonedDateTime = { ZonedDateTime.now() }
+    private val monotonicNowMillis: () -> Long,
+    private val now: () -> ZonedDateTime
 ) {
+    constructor(
+        dao: BellDao,
+        alarms: AlarmScheduler,
+        now: () -> ZonedDateTime = { ZonedDateTime.now() }
+    ) : this(
+        dao = dao,
+        alarms = alarms,
+        monotonicNowMillis = { System.nanoTime() / 1_000_000L },
+        now = now
+    )
+    private enum class HandoffState {
+        STARTING,
+        DISPATCHED
+    }
+
+    private data class PendingHandoff(
+        val token: Long,
+        val delivery: BellDelivery,
+        var state: HandoffState,
+        var dispatchedAtMonotonicMillis: Long = 0L
+    )
+
     val bells: Flow<List<BellItem>> = dao.observeAll()
         .map { rows -> rows.map { it.toItem() } }
         .distinctUntilChanged()
     private val changes = Mutex()
-    private val queuedDeliveries = mutableListOf<BellDelivery>()
+
+    // In-memory only (cleared on process restart). Guards active Receiver->Service handoffs,
+    // service-owned delivery leases, and the latest handled trigger watermark.
+    private val deliveryLock = Any()
+    private var nextLeaseId = 1L
+    private val pendingHandoffs = LinkedHashMap<Long, PendingHandoff>()
+    private val serviceLeases = LinkedHashMap<Long, BellDelivery>()
+    private var latestHandledTriggerAtMillis: Long? = null
 
     // The UI and receiver share this lock. Once started, finish both sides even if the UI closes.
     private suspend fun <T> change(block: suspend () -> T): T =
         changes.withLock { withContext(Dispatchers.IO + NonCancellable) { block() } }
 
     fun canSchedule() = alarms.canSchedule()
+
+    internal fun currentTimeMillis(): Long = now().toInstant().toEpochMilli()
+
+    internal fun isWithinPlaybackWindow(triggerAtMillis: Long): Boolean {
+        val currentTime = currentTimeMillis()
+        return currentTime >= triggerAtMillis && currentTime - triggerAtMillis < DELIVERY_WINDOW_MILLIS
+    }
+
+    internal fun latestHandledTriggerAtMillis(): Long? = synchronized(deliveryLock) {
+        val watermark = latestHandledTriggerAtMillis ?: return null
+        if (currentTimeMillis() < watermark) {
+            latestHandledTriggerAtMillis = null
+            null
+        } else {
+            watermark
+        }
+    }
+
+    internal fun recordHandledTriggerAtMillis(triggerAtMillis: Long) = synchronized(deliveryLock) {
+        val currentTime = currentTimeMillis()
+        val currentWatermark = latestHandledTriggerAtMillis
+        if (currentWatermark == null ||
+            currentTime < currentWatermark ||
+            triggerAtMillis > currentWatermark
+        ) {
+            latestHandledTriggerAtMillis = triggerAtMillis
+        }
+    }
+
+    internal fun resetPlaybackWatermark() = synchronized(deliveryLock) {
+        latestHandledTriggerAtMillis = null
+    }
+
+    private fun pruneExpiredHandoffsLocked(monotonicNow: Long) {
+        pendingHandoffs.entries.removeAll { (_, handoff) ->
+            handoff.state == HandoffState.DISPATCHED &&
+                monotonicNow - handoff.dispatchedAtMonotonicMillis >= HANDOFF_TIMEOUT_MILLIS
+        }
+    }
+
+    private fun isDeliveryProtectedLocked(delivery: BellDelivery, monotonicNow: Long): Boolean {
+        pruneExpiredHandoffsLocked(monotonicNow)
+        return serviceLeases.values.any { it == delivery } ||
+            pendingHandoffs.values.any { it.delivery == delivery }
+    }
+
+    private fun isDeliveryProtected(delivery: BellDelivery): Boolean = synchronized(deliveryLock) {
+        isDeliveryProtectedLocked(delivery, monotonicNowMillis())
+    }
+
+    private fun clearDispatchedHandoffs(delivery: BellDelivery) = synchronized(deliveryLock) {
+        pendingHandoffs.entries.removeAll { (_, handoff) ->
+            handoff.delivery == delivery && handoff.state == HandoffState.DISPATCHED
+        }
+    }
+
+    internal fun hasProtectedDelivery(delivery: BellDelivery): Boolean = isDeliveryProtected(delivery)
+
+    internal fun activeProtectedDeliveryCount(): Int = synchronized(deliveryLock) {
+        pruneExpiredHandoffsLocked(monotonicNowMillis())
+        serviceLeases.size + pendingHandoffs.size
+    }
 
     suspend fun add(name: String, hour: Int, minute: Int, days: Set<DayOfWeek>): BellItem = change {
         val bell = BellEntity(
@@ -84,6 +198,7 @@ internal class BellRepository(
     suspend fun delete(id: Long) = change {
         val bell = dao.find(id) ?: return@change
         dao.delete(id)
+        clearDispatchedHandoffs(BellDelivery(id, bell.revision))
         alarms.cancel(id, bell.revision)
     }
 
@@ -92,47 +207,167 @@ internal class BellRepository(
 
     // Wait for a registration in progress before deciding whether to start the service.
     suspend fun isCurrent(id: Long, revision: Long): Boolean = changes.withLock {
-        current(id, revision) != null
+        withContext(Dispatchers.IO) { current(id, revision) != null }
     }
 
-    // Keep screen reconciliation from retiring a delivery that is waiting for playback.
-    suspend fun withQueuedDelivery(delivery: BellDelivery, play: suspend () -> Unit) {
-        changes.withLock { queuedDeliveries.add(delivery) }
-        try {
-            play()
-        } finally {
-            withContext(NonCancellable) {
-                changes.withLock { queuedDeliveries.remove(delivery) }
+    // Protect an incoming broadcast from reconcile/recalculate/duplicate handoffs before service start.
+    suspend fun beginHandoff(delivery: BellDelivery): HandoffStart = changes.withLock {
+        withContext(Dispatchers.IO) {
+            if (current(delivery.id, delivery.revision) == null) {
+                return@withContext HandoffStart.NotCurrent
+            }
+            synchronized(deliveryLock) {
+                val nowMono = monotonicNowMillis()
+                if (isDeliveryProtectedLocked(delivery, nowMono)) {
+                    return@synchronized HandoffStart.AlreadyInFlight
+                }
+                val token = nextLeaseId++
+                pendingHandoffs[token] = PendingHandoff(
+                    token = token,
+                    delivery = delivery,
+                    state = HandoffState.STARTING
+                )
+                HandoffStart.Acquired(token)
             }
         }
     }
 
-    // Recheck inside the mutation lock. A queued delivery may have been edited or cancelled.
-    suspend fun consume(id: Long, revision: Long, receivedAtMillis: Long? = null): Boolean = change {
-        val bell = current(id, revision) ?: return@change false
-        val trigger = bell.triggerAtMillis ?: return@change false
-        val currentTime = now().toInstant().toEpochMilli()
-        val receivedAt = receivedAtMillis ?: currentTime
-        if (receivedAt < trigger || currentTime < trigger) {
+    fun markHandoffDispatched(token: Long) = synchronized(deliveryLock) {
+        val handoff = pendingHandoffs[token] ?: return
+        handoff.state = HandoffState.DISPATCHED
+        handoff.dispatchedAtMonotonicMillis = monotonicNowMillis()
+    }
+
+    fun cancelHandoff(token: Long) {
+        synchronized(deliveryLock) {
+            pendingHandoffs.remove(token)
+        }
+    }
+
+    suspend fun failHandoff(token: Long, delivery: BellDelivery): Unit = change {
+        val stillProtected = synchronized(deliveryLock) {
+            pendingHandoffs.remove(token)
+            isDeliveryProtectedLocked(delivery, monotonicNowMillis())
+        }
+        if (stillProtected) return@change
+        retireFailedDeliveryLocked(delivery.id, delivery.revision)
+    }
+
+    // Called synchronously by BellPlaybackService.onStartCommand() to adopt handoff protection immediately.
+    fun acquireServiceDelivery(delivery: BellDelivery, handoffToken: Long? = null): Long =
+        synchronized(deliveryLock) {
+            pruneExpiredHandoffsLocked(monotonicNowMillis())
+            val matchingHandoff = handoffToken?.let { pendingHandoffs[it] }
+            if (matchingHandoff != null && matchingHandoff.delivery == delivery) {
+                pendingHandoffs.remove(handoffToken)
+            } else {
+                pendingHandoffs.entries.removeAll { (_, handoff) ->
+                    handoff.delivery == delivery && handoff.state == HandoffState.DISPATCHED
+                }
+            }
+            val leaseId = nextLeaseId++
+            serviceLeases[leaseId] = delivery
+            leaseId
+        }
+
+    fun releaseServiceDelivery(leaseId: Long) {
+        synchronized(deliveryLock) {
+            serviceLeases.remove(leaseId)
+        }
+    }
+
+    fun releaseServiceDeliveries(leaseIds: Collection<Long>) {
+        synchronized(deliveryLock) {
+            leaseIds.forEach { serviceLeases.remove(it) }
+        }
+    }
+
+    // Keep screen reconciliation from retiring a delivery that is waiting for playback.
+    suspend fun withQueuedDelivery(delivery: BellDelivery, play: suspend () -> Unit) {
+        val leaseId = changes.withLock { acquireServiceDelivery(delivery) }
+        try {
+            play()
+        } finally {
+            releaseServiceDelivery(leaseId)
+        }
+    }
+
+    // Validate an incoming delivery against Room using the live clock without consuming playable ones.
+    // Early arrivals are re-armed and already-expired arrivals are retired without affecting active playback.
+    suspend fun evaluateDelivery(id: Long, revision: Long): DeliveryInspection = change {
+        val bell = current(id, revision) ?: return@change DeliveryInspection.NotCurrent
+        val trigger = bell.triggerAtMillis ?: return@change DeliveryInspection.NotCurrent
+        val currentNow = now()
+        val currentTime = currentNow.toInstant().toEpochMilli()
+        when {
+            currentTime < trigger -> {
+                rearm(bell, trigger)
+                DeliveryInspection.Early(trigger)
+            }
+            currentTime - trigger >= DELIVERY_WINDOW_MILLIS -> {
+                advance(bell, currentNow)
+                DeliveryInspection.Expired(trigger)
+            }
+            else -> DeliveryInspection.Playable(trigger)
+        }
+    }
+
+    // Recheck inside the mutation lock right before audible playback starts.
+    // Expiration is always evaluated against the live playback start time (60s window).
+    suspend fun consumeForPlayback(id: Long, revision: Long): ConsumeOutcome = change {
+        val bell = current(id, revision) ?: return@change ConsumeOutcome.NOT_CURRENT
+        val trigger = bell.triggerAtMillis ?: return@change ConsumeOutcome.NOT_CURRENT
+        val currentNow = now()
+        val currentTime = currentNow.toInstant().toEpochMilli()
+        if (currentTime < trigger) {
             // An early broadcast or a backward clock change needs the same occurrence re-armed.
             rearm(bell, trigger)
-            return@change false
+            return@change ConsumeOutcome.EARLY_REARMED
         }
 
         // A missed occurrence still needs to be retired, even when it is too late to play.
-        advance(bell)
-        receivedAt - trigger < DELIVERY_WINDOW_MILLIS
+        advance(bell, currentNow)
+        if (currentTime - trigger >= DELIVERY_WINDOW_MILLIS) {
+            return@change ConsumeOutcome.EXPIRED_RETIRED
+        }
+        recordHandledTriggerAtMillis(trigger)
+        ConsumeOutcome.PLAYABLE
+    }
+
+    suspend fun consume(id: Long, revision: Long): Boolean =
+        consumeForPlayback(id, revision) == ConsumeOutcome.PLAYABLE
+
+    // Retire an occurrence without audio (preempted earlier queue item, older late arrival, or no audio).
+    suspend fun retireSilently(id: Long, revision: Long): Unit = change {
+        val bell = current(id, revision) ?: return@change
+        val currentNow = now()
+        val currentTime = currentNow.toInstant().toEpochMilli()
+        val trigger = bell.triggerAtMillis
+        if (trigger != null && currentTime < trigger) {
+            // Clock moved backward before retirement; re-arm instead of dropping the occurrence.
+            rearm(bell, trigger)
+            return@change
+        }
+        advance(bell, currentNow)
     }
 
     // Retire a delivery that could not start playback without re-arming the failed occurrence.
     suspend fun failDelivery(id: Long, revision: Long): Unit = change {
-        // Another broadcast may already be queued in the playback service for this occurrence.
-        if (BellDelivery(id, revision) in queuedDeliveries) return@change
-        val bell = current(id, revision) ?: return@change
-        val trigger = bell.triggerAtMillis ?: return@change
+        // Another broadcast may already be in handoff or queued in the playback service for this occurrence.
+        if (isDeliveryProtected(BellDelivery(id, revision))) return@change
+        retireFailedDeliveryLocked(id, revision)
+    }
+
+    private suspend fun retireFailedDeliveryLocked(id: Long, revision: Long) {
+        val bell = current(id, revision) ?: return
         val currentNow = now()
-        val triggerTime = Instant.ofEpochMilli(trigger).atZone(currentNow.zone)
-        val after = if (currentNow.isAfter(triggerTime)) currentNow else triggerTime
+        val trigger = bell.triggerAtMillis
+        val after = if (trigger != null) {
+            val triggerTime = Instant.ofEpochMilli(trigger).atZone(currentNow.zone)
+            if (currentNow.isAfter(triggerTime)) currentNow else triggerTime
+        } else {
+            currentNow
+        }
         advance(bell, after)
     }
 
@@ -149,6 +384,7 @@ internal class BellRepository(
         }
         val blockedIds = mutableListOf<Long>()
         val newlyBlockedIds = mutableListOf<Long>()
+        val deferredInWindowIds = mutableListOf<Long>()
         for (id in bellIds) {
             currentCoroutineContext().ensureActive()
             change {
@@ -158,28 +394,50 @@ internal class BellRepository(
                         bell = bell,
                         rearmInDeliveryWindow = rearmInDeliveryWindow,
                         blockedIds = blockedIds,
-                        newlyBlockedIds = newlyBlockedIds
+                        newlyBlockedIds = newlyBlockedIds,
+                        deferredInWindowIds = deferredInWindowIds
                     )
                     bell.failureReason == ScheduleFailureReason.PERMISSION_DENIED ->
                         reconcilePermissionBlockedBell(bell = bell, blockedIds = blockedIds)
                 }
             }
         }
-        return ReconcileResult(blockedIds = blockedIds, newlyBlockedIds = newlyBlockedIds)
+        return ReconcileResult(
+            blockedIds = blockedIds,
+            newlyBlockedIds = newlyBlockedIds,
+            deferredInWindowIds = deferredInWindowIds
+        )
     }
 
     private suspend fun reconcileActiveBell(
         bell: BellEntity,
         rearmInDeliveryWindow: Boolean,
         blockedIds: MutableList<Long>,
-        newlyBlockedIds: MutableList<Long>
+        newlyBlockedIds: MutableList<Long>,
+        deferredInWindowIds: MutableList<Long>
     ) {
-        // The service handles this occurrence and any attempt to schedule its successor.
-        if (BellDelivery(bell.id, bell.revision) in queuedDeliveries) return
+        // The receiver/service handles this occurrence and any attempt to schedule its successor.
+        if (isDeliveryProtected(BellDelivery(bell.id, bell.revision))) return
 
         val currentNow = now()
         val currentTime = currentNow.toInstant().toEpochMilli()
-        val trigger = checkNotNull(bell.triggerAtMillis)
+        val trigger = bell.triggerAtMillis
+        if (trigger == null) {
+            // Repair an inconsistent active row that lost its trigger timestamp.
+            if (!alarms.canSchedule()) {
+                val pendingTrigger = bell.toItem().nextTrigger(currentNow).toInstant().toEpochMilli()
+                blockForPermission(bell, pendingTriggerAtMillis = pendingTrigger)
+                blockedIds += bell.id
+                newlyBlockedIds += bell.id
+                return
+            }
+            val repaired = register(bell, currentNow)
+            if (repaired.failureReason == ScheduleFailureReason.PERMISSION_DENIED) {
+                blockedIds += repaired.id
+                newlyBlockedIds += repaired.id
+            }
+            return
+        }
         val expired = currentTime - trigger >= DELIVERY_WINDOW_MILLIS
 
         // Retire expired one-time bells first so permission recovery never schedules them for tomorrow.
@@ -205,7 +463,10 @@ internal class BellRepository(
             expired -> register(bell, currentNow)
             // After boot or permission restoration, even an in-window occurrence needs a new alarm.
             rearmInDeliveryWindow -> rearm(bell, trigger)
-            else -> bell
+            else -> {
+                deferredInWindowIds += bell.id
+                bell
+            }
         }
         if (reconciled.failureReason == ScheduleFailureReason.PERMISSION_DENIED) {
             blockedIds += reconciled.id
@@ -254,6 +515,7 @@ internal class BellRepository(
     // Recalculate active and permission-blocked alarms from wall-clock rules on time or zone change.
     // Acquire the mutation lock per bell so durable background jobs can stop and resume cleanly.
     suspend fun recalculateForTimeChange() {
+        resetPlaybackWatermark()
         val bellIds = changes.withLock {
             withContext(Dispatchers.IO) {
                 dao.activeOrFailedWith(ScheduleFailureReason.PERMISSION_DENIED).map { it.id }
@@ -273,12 +535,21 @@ internal class BellRepository(
     }
 
     private suspend fun recalculateActiveBell(bell: BellEntity) {
-        // The service handles this occurrence and any attempt to schedule its successor.
-        if (BellDelivery(bell.id, bell.revision) in queuedDeliveries) return
+        // The receiver/service handles this occurrence and any attempt to schedule its successor.
+        if (isDeliveryProtected(BellDelivery(bell.id, bell.revision))) return
 
         val currentNow = now()
         val currentTime = currentNow.toInstant().toEpochMilli()
-        val trigger = checkNotNull(bell.triggerAtMillis)
+        val trigger = bell.triggerAtMillis
+        if (trigger == null) {
+            val recalculated = bell.toItem().nextTrigger(currentNow).toInstant().toEpochMilli()
+            if (!alarms.canSchedule()) {
+                blockForPermission(bell, pendingTriggerAtMillis = recalculated)
+            } else {
+                register(bell, currentNow)
+            }
+            return
+        }
         val withinDeliveryWindow =
             trigger <= currentTime && currentTime - trigger < DELIVERY_WINDOW_MILLIS
         if (withinDeliveryWindow && bell.matchesLocalSchedule(trigger, currentNow.zone)) {
@@ -375,6 +646,7 @@ internal class BellRepository(
         // Commit the desired occurrence first so even a process restart rejects the old revision.
         // Reconciliation can re-arm this stored occurrence if registration is interrupted.
         dao.update(next)
+        clearDispatchedHandoffs(BellDelivery(bell.id, bell.revision))
         val result = alarms.schedule(next.id, next.revision, trigger)
         if (bell.isEnabled) alarms.cancel(bell.id, bell.revision)
         return when (result) {
@@ -405,6 +677,7 @@ internal class BellRepository(
             pendingTriggerAtMillis = pendingTriggerAtMillis
         )
         dao.update(blocked)
+        clearDispatchedHandoffs(BellDelivery(bell.id, bell.revision))
         if (bell.isEnabled) alarms.cancel(bell.id, bell.revision)
         return blocked
     }
@@ -420,6 +693,7 @@ internal class BellRepository(
             pendingTriggerAtMillis = null
         )
         dao.update(disabled)
+        clearDispatchedHandoffs(BellDelivery(bell.id, bell.revision))
         if (bell.isEnabled) alarms.cancel(bell.id, bell.revision)
         return disabled
     }

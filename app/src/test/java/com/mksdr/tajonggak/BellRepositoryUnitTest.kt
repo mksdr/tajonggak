@@ -1,8 +1,10 @@
 package com.mksdr.tajonggak
 
+import android.os.Build
 import java.time.DayOfWeek
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -24,12 +26,13 @@ class BellRepositoryUnitTest {
     private lateinit var alarms: FakeAlarmScheduler
     private lateinit var repository: BellRepository
     private var now = ZonedDateTime.parse("2026-12-14T07:59:00+09:00[Asia/Seoul]")
+    private var monotonicNow = 1_000L
 
     @Before
     fun setUp() {
         dao = FakeBellDao()
         alarms = FakeAlarmScheduler()
-        repository = BellRepository(dao, alarms) { now }
+        repository = BellRepository(dao, alarms, monotonicNowMillis = { monotonicNow }) { now }
     }
 
     @Test
@@ -189,12 +192,10 @@ class BellRepositoryUnitTest {
         val delivery = BellDelivery(bell.id, initial.revision)
         alarms.active.remove(bell.id to initial.revision)
         now = now.plusMinutes(1)
-        val receivedAtMillis = now.toInstant().toEpochMilli()
-
         repository.withQueuedDelivery(delivery) {
             repository.failDelivery(bell.id, initial.revision)
             assertEquals(initial, dao.find(bell.id))
-            assertTrue(repository.consume(bell.id, initial.revision, receivedAtMillis))
+            assertTrue(repository.consume(bell.id, initial.revision))
         }
     }
 
@@ -678,19 +679,32 @@ class BellRepositoryUnitTest {
     }
 
     @Test
-    fun recalculateForTimeChangePreservesQueuedDelivery() = runBlocking {
-        val bell = repository.add("대기 중", 8, 0, emptySet())
-        val initial = checkNotNull(dao.find(bell.id))
-        val delivery = BellDelivery(bell.id, initial.revision)
+    fun recalculateForTimeChangePreservesQueuedDeliveryAndConsumeEnforces60SecondWindow() = runBlocking {
+        // Timely queued bell stays protected from recalculateForTimeChange and plays within 60s.
+        val timely = repository.add("정시 대기", 8, 0, emptySet())
+        val timelyInitial = checkNotNull(dao.find(timely.id))
         now = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
-        val receivedAtMillis = now.toInstant().toEpochMilli()
+        repository.withQueuedDelivery(BellDelivery(timely.id, timelyInitial.revision)) {
+            now = ZonedDateTime.parse("2026-12-14T08:00:59+09:00[Asia/Seoul]")
+            repository.recalculateForTimeChange()
+            assertEquals(timelyInitial, dao.find(timely.id))
+            assertTrue(repository.consume(timely.id, timelyInitial.revision))
+        }
+        assertFalse(checkNotNull(dao.find(timely.id)).isEnabled)
 
-        repository.withQueuedDelivery(delivery) {
+        // When clock jumps past 60s while queued, recalculateForTimeChange still defers to service,
+        // and consume() retires the occurrence without playing.
+        now = ZonedDateTime.parse("2026-12-14T07:59:00+09:00[Asia/Seoul]")
+        val expired = repository.add("만료 대기", 8, 0, emptySet())
+        val expiredInitial = checkNotNull(dao.find(expired.id))
+        now = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
+        repository.withQueuedDelivery(BellDelivery(expired.id, expiredInitial.revision)) {
             now = ZonedDateTime.parse("2026-12-14T09:00:00+09:00[Asia/Seoul]")
             repository.recalculateForTimeChange()
-            assertEquals(initial, dao.find(bell.id))
-            assertTrue(repository.consume(bell.id, initial.revision, receivedAtMillis))
+            assertEquals(expiredInitial, dao.find(expired.id))
+            assertFalse(repository.consume(expired.id, expiredInitial.revision))
         }
+        assertFalse(checkNotNull(dao.find(expired.id)).isEnabled)
         assertTrue(alarms.active.isEmpty())
     }
 
@@ -1140,10 +1154,354 @@ class BellRepositoryUnitTest {
         )
     }
 
+    @Test
+    fun activeRowWithNullTriggerAtMillisIsSafelyRepairedOrHandledAcrossAllPaths() = runBlocking {
+        val corruptForReconcile = dao.insert(
+            BellEntity(
+                name = "복구 대상",
+                hour = 8,
+                minute = 0,
+                daysMask = setOf(DayOfWeek.MONDAY).toDaysMask(),
+                isEnabled = true,
+                triggerAtMillis = null,
+                revision = 2L
+            )
+        )
+        val corruptForFailDelivery = dao.insert(
+            BellEntity(
+                name = "인계 실패 대상",
+                hour = 10,
+                minute = 0,
+                daysMask = 0,
+                isEnabled = true,
+                triggerAtMillis = null,
+                revision = 4L
+            )
+        )
+
+        // Delivery inspection and consume do not crash on null triggerAtMillis.
+        assertEquals(DeliveryInspection.NotCurrent, repository.evaluateDelivery(corruptForReconcile, 2L))
+        assertEquals(ConsumeOutcome.NOT_CURRENT, repository.consumeForPlayback(corruptForReconcile, 2L))
+
+        // failDelivery retires one-time corrupt row without crashing.
+        repository.failDelivery(corruptForFailDelivery, 4L)
+        assertFalse(checkNotNull(dao.find(corruptForFailDelivery)).isEnabled)
+
+        // reconcile repairs corruptForReconcile when permission is available.
+        val expectedEight = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
+            .toInstant().toEpochMilli()
+        assertTrue(repository.reconcile().blockedIds.isEmpty())
+        val repairedReconcile = checkNotNull(dao.find(corruptForReconcile))
+        assertTrue(repairedReconcile.isEnabled)
+        assertEquals(expectedEight, repairedReconcile.triggerAtMillis)
+        assertEquals(expectedEight, alarms.active[corruptForReconcile to repairedReconcile.revision])
+
+        // Insert corruptForRecalculate in isolation AFTER reconcile() and verify recalculateForTimeChange() repairs it.
+        val corruptForRecalculate = dao.insert(
+            BellEntity(
+                name = "재계산 대상",
+                hour = 9,
+                minute = 0,
+                daysMask = 0,
+                isEnabled = true,
+                triggerAtMillis = null,
+                revision = 3L
+            )
+        )
+        val expectedNine = ZonedDateTime.parse("2026-12-14T09:00:00+09:00[Asia/Seoul]")
+            .toInstant().toEpochMilli()
+        repository.recalculateForTimeChange()
+        val repairedRecalc = checkNotNull(dao.find(corruptForRecalculate))
+        assertTrue(repairedRecalc.isEnabled)
+        assertTrue(repairedRecalc.revision > 3L)
+        assertEquals(expectedNine, repairedRecalc.triggerAtMillis)
+        assertEquals(expectedNine, alarms.active[corruptForRecalculate to repairedRecalc.revision])
+
+        // Also test corrupt null-trigger rows during reconcile & recalculate WITHOUT permission in isolation.
+        val noPermReconcile = dao.insert(
+            BellEntity(
+                name = "권한없음 복구",
+                hour = 11,
+                minute = 0,
+                daysMask = setOf(DayOfWeek.MONDAY).toDaysMask(),
+                isEnabled = true,
+                triggerAtMillis = null,
+                revision = 5L
+            )
+        )
+        alarms.permission = false
+        val blockedResult = repository.reconcile()
+        assertTrue(noPermReconcile in blockedResult.blockedIds)
+        assertEquals(
+            ScheduleFailureReason.PERMISSION_DENIED,
+            checkNotNull(dao.find(noPermReconcile)).failureReason
+        )
+        assertEquals(
+            ZonedDateTime.parse("2026-12-14T11:00:00+09:00[Asia/Seoul]").toInstant().toEpochMilli(),
+            checkNotNull(dao.find(noPermReconcile)).pendingTriggerAtMillis
+        )
+
+        val noPermRecalc = dao.insert(
+            BellEntity(
+                name = "권한없음 재계산",
+                hour = 12,
+                minute = 0,
+                daysMask = setOf(DayOfWeek.MONDAY).toDaysMask(),
+                isEnabled = true,
+                triggerAtMillis = null,
+                revision = 7L
+            )
+        )
+        repository.recalculateForTimeChange()
+        val recalcBlocked = checkNotNull(dao.find(noPermRecalc))
+        assertFalse(recalcBlocked.isEnabled)
+        assertEquals(ScheduleFailureReason.PERMISSION_DENIED, recalcBlocked.failureReason)
+        assertEquals(
+            ZonedDateTime.parse("2026-12-14T12:00:00+09:00[Asia/Seoul]").toInstant().toEpochMilli(),
+            recalcBlocked.pendingTriggerAtMillis
+        )
+    }
+
+    @Test
+    fun deliveryWindowBoundary59999And60000InEvaluateAndConsume() = runBlocking {
+        val bellA = repository.add("59999", 8, 0, emptySet())
+        val revA = checkNotNull(dao.find(bellA.id)).revision
+        val bellB = repository.add("60000", 8, 0, setOf(DayOfWeek.MONDAY))
+        val revB = checkNotNull(dao.find(bellB.id)).revision
+        val trigger = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
+        val triggerMillis = trigger.toInstant().toEpochMilli()
+
+        now = trigger.plusNanos(59_999_000_000L)
+        assertEquals(DeliveryInspection.Playable(triggerMillis), repository.evaluateDelivery(bellA.id, revA))
+        assertEquals(ConsumeOutcome.PLAYABLE, repository.consumeForPlayback(bellA.id, revA))
+        assertFalse(checkNotNull(dao.find(bellA.id)).isEnabled)
+
+        now = trigger.plusNanos(60_000_000_000L)
+        assertEquals(DeliveryInspection.Expired(triggerMillis), repository.evaluateDelivery(bellB.id, revB))
+        val advancedB = checkNotNull(dao.find(bellB.id))
+        assertTrue(advancedB.isEnabled)
+        assertTrue(advancedB.revision > revB)
+        assertEquals(trigger.plusWeeks(1).toInstant().toEpochMilli(), advancedB.triggerAtMillis)
+    }
+
+    @Test
+    fun handoffProtectionGuardsGapAgainstReconcileRecalculateDuplicatesAndExpiresByMonotonicTtl() = runBlocking {
+        val bell = repository.add("인계 보호", 8, 0, setOf(DayOfWeek.MONDAY))
+        val initial = checkNotNull(dao.find(bell.id))
+        val delivery = BellDelivery(bell.id, initial.revision)
+        now = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
+
+        // Launch competing reconcile, recalculateForTimeChange, duplicate beginHandoff, and failDelivery
+        // concurrently against an in-progress beginHandoff() using a deterministic barrier.
+        val enteredBeginHandoff = CompletableDeferred<Unit>()
+        val releaseBeginHandoff = CompletableDeferred<Unit>()
+        dao.onFind = { id ->
+            if (id == bell.id && enteredBeginHandoff.complete(Unit)) {
+                runBlocking { withTimeout(5_000) { releaseBeginHandoff.await() } }
+            }
+        }
+        val acquired: HandoffStart.Acquired
+        try {
+            val handoffDeferred = async { repository.beginHandoff(delivery) }
+            withTimeout(5_000) { enteredBeginHandoff.await() }
+
+            alarms.permission = false
+            now = ZonedDateTime.parse("2026-12-14T09:00:00+09:00[Asia/Seoul]")
+            val competingDuplicate = async { repository.beginHandoff(delivery) }
+            val competingReconcile = async { repository.reconcile() }
+            val competingRecalc = async { repository.recalculateForTimeChange() }
+            val competingFail = async { repository.failDelivery(bell.id, initial.revision) }
+
+            releaseBeginHandoff.complete(Unit)
+            acquired = withTimeout(5_000) { handoffDeferred.await() } as HandoffStart.Acquired
+            assertEquals(HandoffStart.AlreadyInFlight, withTimeout(5_000) { competingDuplicate.await() })
+            assertTrue(withTimeout(5_000) { competingReconcile.await() }.blockedIds.isEmpty())
+            withTimeout(5_000) { competingRecalc.await() }
+            withTimeout(5_000) { competingFail.await() }
+        } finally {
+            releaseBeginHandoff.complete(Unit)
+            dao.onFind = null
+        }
+        assertEquals(initial, dao.find(bell.id))
+
+        repository.markHandoffDispatched(acquired.token)
+        // Duplicate handoff and concurrent reconcile/recalculate while dispatched must still be guarded.
+        val dispatchedRace = listOf(
+            async { assertEquals(HandoffStart.AlreadyInFlight, repository.beginHandoff(delivery)) },
+            async { assertTrue(repository.reconcile().blockedIds.isEmpty()) },
+            async { repository.recalculateForTimeChange() },
+            async { repository.failDelivery(bell.id, initial.revision) }
+        )
+        withTimeout(5_000) { dispatchedRace.awaitAll() }
+        assertEquals(initial, dao.find(bell.id))
+
+        // Service adopts the handoff token seamlessly.
+        val leaseId = repository.acquireServiceDelivery(delivery, acquired.token)
+        // Monotonic time advancing past TTL does NOT expire a service-owned lease.
+        monotonicNow += HANDOFF_TIMEOUT_MILLIS + 1_000L
+        assertTrue(repository.hasProtectedDelivery(delivery))
+
+        repository.releaseServiceDelivery(leaseId)
+        assertFalse(repository.hasProtectedDelivery(delivery))
+        assertEquals(0, repository.activeProtectedDeliveryCount())
+
+        // If service never picks up a dispatched handoff, monotonic TTL prevents permanent leaks.
+        alarms.permission = true
+        now = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
+        val leaked = repository.beginHandoff(delivery) as HandoffStart.Acquired
+        repository.markHandoffDispatched(leaked.token)
+        assertTrue(repository.hasProtectedDelivery(delivery))
+        monotonicNow += HANDOFF_TIMEOUT_MILLIS
+        assertFalse(repository.hasProtectedDelivery(delivery))
+        assertEquals(0, repository.activeProtectedDeliveryCount())
+
+        // cancelHandoff and failHandoff clean up immediately without leaving leaks.
+        val cancelled = repository.beginHandoff(delivery) as HandoffStart.Acquired
+        repository.cancelHandoff(cancelled.token)
+        assertFalse(repository.hasProtectedDelivery(delivery))
+
+        val failed = repository.beginHandoff(delivery) as HandoffStart.Acquired
+        repository.failHandoff(failed.token, delivery)
+        assertFalse(repository.hasProtectedDelivery(delivery))
+        assertTrue(checkNotNull(dao.find(bell.id)).revision > initial.revision)
+    }
+
+    @Test
+    fun acquireServiceDeliveryNeverRemovesDifferentDeliverysPendingHandoffOnTokenCollision() = runBlocking {
+        val bellA = repository.add("재전달 A", 8, 0, setOf(DayOfWeek.MONDAY))
+        val bellB = repository.add("신규 인계 B", 8, 0, setOf(DayOfWeek.MONDAY))
+        val rowA = checkNotNull(dao.find(bellA.id))
+        val rowB = checkNotNull(dao.find(bellB.id))
+        val deliveryA = BellDelivery(bellA.id, rowA.revision)
+        val deliveryB = BellDelivery(bellB.id, rowB.revision)
+        now = ZonedDateTime.parse("2026-12-14T08:00:00+09:00[Asia/Seoul]")
+
+        // In the new process, delivery B receives token 1.
+        val handoffB = repository.beginHandoff(deliveryB) as HandoffStart.Acquired
+        repository.markHandoffDispatched(handoffB.token)
+
+        // A redelivered intent for delivery A arrives carrying colliding token 1 from the old process.
+        val leaseA = repository.acquireServiceDelivery(deliveryA, handoffToken = handoffB.token)
+        try {
+            // Delivery B's pending handoff protection MUST still be intact!
+            assertTrue(repository.hasProtectedDelivery(deliveryB))
+            alarms.permission = false
+            assertTrue(repository.reconcile().blockedIds.isEmpty())
+            assertEquals(rowB, dao.find(bellB.id))
+        } finally {
+            repository.releaseServiceDelivery(leaseA)
+            repository.cancelHandoff(handoffB.token)
+        }
+        assertEquals(0, repository.activeProtectedDeliveryCount())
+    }
+
+    @Test
+    fun bellSchedulerHandlesExceptionsSdkVersionsAndAlwaysCancelsPendingIntent() {
+        var canScheduleFlag = true
+        var throwOnCanSchedule = false
+        var throwOnSet: RuntimeException? = null
+        var throwOnCancelAlarm = false
+        var handleCancelled = 0
+        var alarmCancelled = 0
+
+        val handle = object : AlarmOperationHandle {
+            override fun cancel() {
+                handleCancelled += 1
+            }
+        }
+        val gateway = object : AlarmManagerGateway {
+            override fun canScheduleExactAlarms(): Boolean {
+                if (throwOnCanSchedule) throw IllegalStateException("IPC error")
+                return canScheduleFlag
+            }
+
+            override fun createOperation(id: Long, revision: Long): AlarmOperationHandle = handle
+            override fun findOperation(id: Long, revision: Long): AlarmOperationHandle = handle
+            override fun setAlarmClock(triggerAtMillis: Long, operation: AlarmOperationHandle) {
+                throwOnSet?.let { throw it }
+            }
+
+            override fun cancelAlarm(operation: AlarmOperationHandle) {
+                alarmCancelled += 1
+                if (throwOnCancelAlarm) throw RuntimeException("AlarmManager cancel failed")
+            }
+        }
+
+        // SecurityException on Android 12+ maps to PERMISSION_DENIED and cancels operation.
+        val schedulerS = BellScheduler(gateway, sdkInt = Build.VERSION_CODES.S) { _, _ -> }
+        throwOnSet = SecurityException("Denied")
+        assertEquals(ScheduleResult.PERMISSION_DENIED, schedulerS.schedule(1L, 1L, 1_000L))
+        assertEquals(1, alarmCancelled)
+        assertEquals(1, handleCancelled)
+
+        // SecurityException on Android 11 (< S) maps to FAILED (no exact alarm permission model).
+        val schedulerR = BellScheduler(gateway, sdkInt = Build.VERSION_CODES.R) { _, _ -> }
+        assertEquals(ScheduleResult.FAILED, schedulerR.schedule(1L, 1L, 1_000L))
+
+        // RuntimeException with permission still granted (or IPC failure checking it) maps to FAILED.
+        throwOnSet = IllegalStateException("Too many alarms")
+        canScheduleFlag = true
+        assertEquals(ScheduleResult.FAILED, schedulerS.schedule(1L, 1L, 1_000L))
+        throwOnCanSchedule = true
+        assertEquals(ScheduleResult.FAILED, schedulerS.schedule(1L, 1L, 1_000L))
+        throwOnCanSchedule = false
+
+        // RuntimeException when permission was revoked mid-call maps to PERMISSION_DENIED.
+        throwOnSet = RuntimeException("Revoked mid-call")
+        val revokingGateway = object : AlarmManagerGateway by gateway {
+            private var calls = 0
+            override fun canScheduleExactAlarms(): Boolean = calls++ == 0
+        }
+        val revokingScheduler = BellScheduler(revokingGateway, sdkInt = Build.VERSION_CODES.S) { _, _ -> }
+        assertEquals(ScheduleResult.PERMISSION_DENIED, revokingScheduler.schedule(1L, 1L, 1_000L))
+
+        // cancel() still cancels PendingIntent even when AlarmManager.cancel() throws.
+        val beforeHandleCancelled = handleCancelled
+        throwOnCancelAlarm = true
+        schedulerS.cancel(1L, 1L)
+        assertEquals(beforeHandleCancelled + 1, handleCancelled)
+    }
+
+    @Test
+    fun bootCompletedActionMatcherAcceptsOnlyBootCompleted() {
+        assertTrue(isBootCompletedAction("android.intent.action.BOOT_COMPLETED"))
+        assertFalse(isBootCompletedAction("android.intent.action.TIME_SET"))
+        assertFalse(isBootCompletedAction(null))
+    }
+
+    @Test
+    fun deliveryRecoveryDelayAndDeferredInWindowReconcileHandlePreTriggerAndInWindowBells() = runBlocking {
+        val triggerMillis = 1_000_000L
+        // Pre-trigger escalation waits past trigger + 60s (> 60s total).
+        assertEquals(65_000L, deliveryRecoveryDelayMillis(triggerMillis, triggerMillis - 5_000L))
+        // Mid-window escalation waits only the remaining portion of the 60s window.
+        assertEquals(45_000L, deliveryRecoveryDelayMillis(triggerMillis, triggerMillis + 15_000L))
+        // Already-expired occurrence schedules immediately.
+        assertEquals(0L, deliveryRecoveryDelayMillis(triggerMillis, triggerMillis + 70_000L))
+        // Unknown trigger falls back to 60s.
+        assertEquals(DELIVERY_WINDOW_MILLIS, deliveryRecoveryDelayMillis(null, triggerMillis))
+
+        // Reconcile with rearmInDeliveryWindow=false reports unprotected in-window bells in deferredInWindowIds.
+        val bell = repository.add("창 내 미정리", 8, 0, emptySet())
+        alarms.active.clear()
+        now = ZonedDateTime.parse("2026-12-14T08:00:30+09:00[Asia/Seoul]")
+        val firstPass = repository.reconcile(rearmInDeliveryWindow = false)
+        assertEquals(listOf(bell.id), firstPass.deferredInWindowIds)
+        assertTrue(alarms.active.isEmpty())
+        assertTrue(checkNotNull(dao.find(bell.id)).isEnabled)
+
+        // Once the 60s window expires, reconcile retires the bell and deferredInWindowIds is empty.
+        now = ZonedDateTime.parse("2026-12-14T08:01:00+09:00[Asia/Seoul]")
+        val secondPass = repository.reconcile(rearmInDeliveryWindow = false)
+        assertTrue(secondPass.deferredInWindowIds.isEmpty())
+        assertFalse(checkNotNull(dao.find(bell.id)).isEnabled)
+    }
+
     private class FakeBellDao : BellDao {
         private var nextId = 1L
         private val rows = LinkedHashMap<Long, BellEntity>()
         private val stream = MutableStateFlow<List<BellEntity>>(emptyList())
+        @Volatile var onFind: ((Long) -> Unit)? = null
 
         private fun publish() {
             stream.value = rows.values.sortedWith(compareBy({ it.hour }, { it.minute }, { it.id }))
@@ -1151,7 +1509,10 @@ class BellRepositoryUnitTest {
 
         override fun observeAll(): Flow<List<BellEntity>> = stream
 
-        override suspend fun find(id: Long): BellEntity? = synchronized(rows) { rows[id] }
+        override suspend fun find(id: Long): BellEntity? {
+            onFind?.invoke(id)
+            return synchronized(rows) { rows[id] }
+        }
 
         override suspend fun enabled(): List<BellEntity> =
             synchronized(rows) { rows.values.filter { it.isEnabled } }
@@ -1178,11 +1539,11 @@ class BellRepositoryUnitTest {
     }
 
     private class FakeAlarmScheduler : AlarmScheduler {
-        val active = mutableMapOf<Pair<Long, Long>, Long>()
-        var accept = true
-        var permission = true
-        var forcedResult: ScheduleResult? = null
-        var onSchedule: ((Long, Long) -> Unit)? = null
+        val active: MutableMap<Pair<Long, Long>, Long> = ConcurrentHashMap()
+        @Volatile var accept = true
+        @Volatile var permission = true
+        @Volatile var forcedResult: ScheduleResult? = null
+        @Volatile var onSchedule: ((Long, Long) -> Unit)? = null
 
         override fun canSchedule() = permission
 

@@ -27,7 +27,12 @@ abstract class BellReconcileJobService : JobService() {
     protected abstract val logTag: String
     protected abstract val failureLogMessage: String
 
-    internal abstract suspend fun runJob(repository: BellRepository)
+    internal open suspend fun runJob(repository: BellRepository) = Unit
+
+    internal open suspend fun runJobAndCheckReschedule(repository: BellRepository): Boolean {
+        runJob(repository)
+        return false
+    }
 
     override fun onStartJob(params: JobParameters): Boolean =
         startWork((application as BellApplication).repository) { wantsReschedule ->
@@ -50,9 +55,9 @@ abstract class BellReconcileJobService : JobService() {
         work?.cancel()
         work = scope.launch {
             try {
-                runJob(repository)
+                val wantsReschedule = runJobAndCheckReschedule(repository)
                 currentCoroutineContext().ensureActive()
-                finish(false)
+                finish(wantsReschedule)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
