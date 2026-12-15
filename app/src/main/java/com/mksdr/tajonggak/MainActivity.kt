@@ -9,6 +9,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mksdr.tajonggak.ui.theme.타종각Theme
 
@@ -17,23 +19,51 @@ class MainActivity : ComponentActivity() {
     private val alarmSettings = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { viewModel.onSettingsResult() }
+    private val openAudioDocument = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> viewModel.onAudioDocumentSelected(uri) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
             타종각Theme {
+                LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+                    viewModel.stopPreview()
+                }
                 val bells by viewModel.bells.collectAsStateWithLifecycle(initialValue = emptyList())
+                val audioAssets by viewModel.audioAssets.collectAsStateWithLifecycle(initialValue = emptyList())
+                val missingAudioAssetIds by viewModel.missingAudioAssetIds.collectAsStateWithLifecycle()
+                val audioUiState by viewModel.audioUiState.collectAsStateWithLifecycle()
+                val previewUiState by viewModel.previewUiState.collectAsStateWithLifecycle(
+                    initialValue = AudioPreviewUiState()
+                )
                 val pendingIds by viewModel.pendingIds.collectAsStateWithLifecycle()
                 BellScreen(
                     bells = bells,
+                    audioAssets = audioAssets,
+                    missingAudioAssetIds = missingAudioAssetIds,
+                    audioUiState = audioUiState,
+                    previewUiState = previewUiState,
                     needsAccess = pendingIds.isNotEmpty(),
                     onAdd = viewModel::add,
                     onUpdate = viewModel::update,
                     onToggle = viewModel::setEnabled,
                     onDelete = viewModel::delete,
                     onSettings = ::openAlarmSettings,
-                    onDismiss = viewModel::dismissAccess
+                    onDismiss = viewModel::dismissAccess,
+                    onImportAudio = ::launchAudioDocumentPicker,
+                    onCancelImportAudio = viewModel::cancelAudioImport,
+                    onEditAudio = viewModel::openAudioEditor,
+                    onSaveAudioEditor = viewModel::saveAudioEditor,
+                    onCancelAudioEditor = viewModel::cancelAudioEditor,
+                    onDeleteAudio = viewModel::deleteAudioAsset,
+                    onPreviewAudio = viewModel::startPreviewAsset,
+                    onPreviewEditorClip = viewModel::startPreviewEditorClip,
+                    onStopPreview = viewModel::stopPreview,
+                    onDismissAudioError = viewModel::clearAudioError,
+                    onConsumeBellAudioSelection = viewModel::consumePendingBellAudioSelection,
+                    onConsumeDeletedAudioAsset = viewModel::consumeDeletedAudioAssetEvent
                 )
             }
         }
@@ -42,6 +72,17 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.onResume()
+    }
+
+    private fun launchAudioDocumentPicker(assignToBellOnSave: Boolean) {
+        if (!viewModel.beginAudioPickerRequest(assignToBellOnSave)) return
+        try {
+            openAudioDocument.launch(arrayOf("audio/*"))
+        } catch (_: ActivityNotFoundException) {
+            viewModel.onAudioPickerLaunchFailed()
+        } catch (_: SecurityException) {
+            viewModel.onAudioPickerLaunchFailed()
+        }
     }
 
     private fun openAlarmSettings() {
