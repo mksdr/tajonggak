@@ -8,6 +8,8 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
@@ -17,6 +19,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -109,19 +112,31 @@ class AudioScreensTest {
             )
         }
 
+        val list = compose.onNode(hasScrollToIndexAction())
+        val missingWarning =
+            "음원 파일이 유실되었습니다. 미리 듣기를 할 수 없으며 예약 재생 시 시스템 기본 알람음으로 대체됩니다."
+        val corruptedWarning =
+            "음원 파일이 손상되었거나 읽을 수 없습니다. 미리 듣기를 할 수 없으며 예약 재생 시 시스템 기본 알람음으로 대체됩니다."
+
+        list.performScrollToNode(hasText("학교 종소리"))
         compose.onNodeWithText("학교 종소리").assertIsDisplayed()
+
+        list.performScrollToNode(hasText("유실된 음원"))
         compose.onNodeWithText("유실된 음원").assertIsDisplayed()
+        list.performScrollToNode(hasText(missingWarning))
+        compose.onNodeWithText(missingWarning).assertIsDisplayed()
+        list.performScrollToNode(hasContentDescription("유실된 음원 미리 듣기"))
+        compose.onNodeWithContentDescription("유실된 음원 미리 듣기").assertIsDisplayed().assertIsNotEnabled()
+
+        list.performScrollToNode(hasText("손상된 음원"))
         compose.onNodeWithText("손상된 음원").assertIsDisplayed()
-        compose.onNodeWithText(
-            checkNotNull(AudioFileAvailability.Missing.toLibraryWarningMessage())
-        ).assertIsDisplayed()
-        compose.onNodeWithText(
-            checkNotNull(AudioFileAvailability.UnreadableOrCorrupted.toLibraryWarningMessage())
-        ).assertIsDisplayed()
-        compose.onNodeWithContentDescription("유실된 음원 미리 듣기").assertIsNotEnabled()
-        compose.onNodeWithContentDescription("손상된 음원 미리 듣기").assertIsNotEnabled()
+        list.performScrollToNode(hasText(corruptedWarning))
+        compose.onNodeWithText(corruptedWarning).assertIsDisplayed()
+        list.performScrollToNode(hasContentDescription("손상된 음원 미리 듣기"))
+        compose.onNodeWithContentDescription("손상된 음원 미리 듣기").assertIsDisplayed().assertIsNotEnabled()
 
         // Toggle preview on valid asset -> changes to "중지" -> clicking stops preview.
+        list.performScrollToNode(hasContentDescription("학교 종소리 미리 듣기"))
         compose.onNodeWithContentDescription("학교 종소리 미리 듣기").assertIsEnabled().performClick()
         compose.onNodeWithContentDescription("학교 종소리 미리 듣기 중지").assertIsDisplayed().performClick()
         assertTrue(stopCalls >= 1)
