@@ -32,6 +32,7 @@ class BellPlaybackControllerTest {
     private lateinit var repository: BellRepository
     private lateinit var assetDao: InMemoryAudioAssetDao
     private lateinit var audioAssets: AudioAssetRepository
+    private val unavailablePlaybackFiles = CopyOnWriteArrayList<Pair<Long, AudioFileAvailability>>()
     private lateinit var scope: CoroutineScope
     private var now = ZonedDateTime.parse("2026-12-14T07:59:00+09:00[Asia/Seoul]")
     private var monotonicNow = 1_000L
@@ -57,7 +58,10 @@ class BellPlaybackControllerTest {
             transactionRunner = FakeTransactionRunner(assetDao, dao),
             fileStore = AudioFileStore(tempFiles.root),
             metadataProbe = FakeAudioMetadataProbe(),
-            bellMutationLock = mutationLock
+            bellMutationLock = mutationLock,
+            onPlaybackFileUnavailable = { assetId, availability ->
+                unavailablePlaybackFiles += assetId to availability
+            }
         )
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     }
@@ -1159,15 +1163,17 @@ class BellPlaybackControllerTest {
     }
 
     @Test
-    fun queuedBellsUseUpdatedClipAndFallBackWithStoredVolumesForDeletedOrMissingAudio() = runBlocking {
+    fun queuedBellsUseUpdatedClipAndFallBackWithStoredVolumesForUnavailableAudio() = runBlocking {
         val trigger = now.plusMinutes(1)
         val first = addBellAt("먼저 재생", trigger)
         val (editedAsset, editedFile) = addClip("edited.audio")
         val (deletedAsset, deletedFile) = addClip("deleted.audio")
         val (missingAsset, missingFile) = addClip("missing.audio")
+        val (emptyAsset, emptyFile) = addClip("empty.audio")
         val edited = addBellAt("구간 수정", trigger, audioAssetId = editedAsset, volume = 50)
         val deleted = addBellAt("음원 삭제", trigger, audioAssetId = deletedAsset, volume = 35)
         val missing = addBellAt("파일 유실", trigger, audioAssetId = missingAsset, volume = 0)
+        val unreadable = addBellAt("빈 파일", trigger, audioAssetId = emptyAsset, volume = 65)
         val started = CompletableDeferred<Unit>()
         val unblock = CompletableDeferred<Unit>()
         val done = CompletableDeferred<Int>()
@@ -1189,29 +1195,38 @@ class BellPlaybackControllerTest {
             controller.onStartCommand(2, edited.delivery())
             controller.onStartCommand(3, deleted.delivery())
             controller.onStartCommand(4, missing.delivery())
+            controller.onStartCommand(5, unreadable.delivery())
             withTimeout(5_000) {
-                while (controller.snapshotQueuedIds() != listOf(edited.id, deleted.id, missing.id)) yield()
+                while (controller.snapshotQueuedIds() != listOf(edited.id, deleted.id, missing.id, unreadable.id)) yield()
             }
 
             assertTrue(audioAssets.updateClip(editedAsset, 2_400L, 20_000L) is AudioAssetResult.Success)
             assertTrue(audioAssets.delete(deletedAsset) is AudioAssetResult.Success)
             assertFalse(deletedFile.exists())
             assertTrue(missingFile.delete())
+            emptyFile.writeBytes(byteArrayOf())
         } finally {
             unblock.complete(Unit)
         }
 
-        assertEquals(4, withTimeout(5_000) { done.await() })
+        assertEquals(5, withTimeout(5_000) { done.await() })
         assertEquals(
             listOf(
                 BellPlaybackSpec(),
                 BellPlaybackSpec(20_000L, BellAudioSource.CustomFile(editedFile), 2_400L, 50),
                 BellPlaybackSpec(volumePercent = 35),
-                BellPlaybackSpec(volumePercent = 0)
+                BellPlaybackSpec(volumePercent = 0),
+                BellPlaybackSpec(volumePercent = 65)
             ),
             audio.specs.toList()
         )
-        for (bell in listOf(first, edited, deleted, missing)) assertFalse(checkNotNull(dao.find(bell.id)).isEnabled)
+        assertEquals(
+            listOf(missingAsset to AudioFileAvailability.Missing, emptyAsset to AudioFileAvailability.UnreadableOrCorrupted),
+            unavailablePlaybackFiles.toList()
+        )
+        for (bell in listOf(first, edited, deleted, missing, unreadable)) {
+            assertFalse(checkNotNull(dao.find(bell.id)).isEnabled)
+        }
         assertEquals(0, repository.activeProtectedDeliveryCount())
     }
 

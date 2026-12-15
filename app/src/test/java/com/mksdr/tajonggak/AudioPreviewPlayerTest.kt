@@ -3,8 +3,10 @@ package com.mksdr.tajonggak
 import java.io.File
 import java.io.FileNotFoundException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -78,7 +80,7 @@ class AudioPreviewPlayerTest {
     }
 
     @Test
-    fun scheduledPlaybackInterruptsPreviewAndRejectsNewPreviewsUntilItFinishes() = runBlocking {
+    fun scheduledPlaybackInterruptsPreviewAndClearsRejectionAfterAllReservationsFinish() = runBlocking {
         val events = mutableListOf<String>()
         val preview = FakeBellMediaPlayer(
             onStart = { events += "preview start" },
@@ -90,6 +92,8 @@ class AudioPreviewPlayerTest {
         val previews = AudioPreviewPlayer(previewAudio { players.next() }, coordinator, this)
         val finishScheduled = CompletableDeferred<Unit>()
         val scheduledStarted = CompletableDeferred<Unit>()
+        val finishSecondScheduled = CompletableDeferred<Unit>()
+        val secondScheduledStarted = CompletableDeferred<Unit>()
 
         try {
             previews.play(File("before.audio"))
@@ -106,20 +110,67 @@ class AudioPreviewPlayerTest {
             assertEquals(listOf("preview start", "preview release", "scheduled start"), events)
             assertEquals(1, preview.releaseCount.get())
 
+            val secondScheduled = launch(start = CoroutineStart.UNDISPATCHED) {
+                coordinator.playScheduled {
+                    secondScheduledStarted.complete(Unit)
+                    finishSecondScheduled.await()
+                    events += "second scheduled end"
+                }
+            }
             previews.play(File("during.audio"))
             assertEquals(AudioPreviewState.BLOCKED_BY_SCHEDULED_PLAYBACK, previews.state.value)
             assertEquals(0, nextPreview.startCount.get())
             assertFalse(scheduled.isCompleted)
             finishScheduled.complete(Unit)
-            withTimeout(5_000) { scheduled.join() }
+            withTimeout(5_000) {
+                scheduled.join()
+                secondScheduledStarted.await()
+            }
+            assertEquals(AudioPreviewState.BLOCKED_BY_SCHEDULED_PLAYBACK, previews.state.value)
 
+            finishSecondScheduled.complete(Unit)
+            withTimeout(5_000) {
+                secondScheduled.join()
+                previews.state.first { it == AudioPreviewState.IDLE }
+            }
+            assertEquals(0, nextPreview.startCount.get())
             previews.play(File("after.audio"))
             withTimeout(5_000) { previews.state.first { it == AudioPreviewState.PLAYING } }
-            assertEquals(listOf("scheduled end", "preview resumed"), events.takeLast(2))
+            assertEquals(listOf("second scheduled end", "preview resumed"), events.takeLast(2))
             assertFalse(players.hasNext())
         } finally {
             finishScheduled.complete(Unit)
+            finishSecondScheduled.complete(Unit)
             previews.stop()
+        }
+    }
+
+    @Test
+    fun cancellingPreviewScopeClearsRejectionWhileScheduledPlaybackContinues() = runBlocking {
+        val coordinator = PlaybackCoordinator()
+        val previewJob = Job(coroutineContext[Job])
+        val previews = AudioPreviewPlayer(
+            previewAudio { throw AssertionError("Rejected preview must not create a player") },
+            coordinator,
+            CoroutineScope(coroutineContext + previewJob)
+        )
+        val finishScheduled = CompletableDeferred<Unit>()
+        val scheduled = launch(start = CoroutineStart.UNDISPATCHED) {
+            coordinator.playScheduled { finishScheduled.await() }
+        }
+
+        try {
+            previews.play(File("during.audio"))
+            assertEquals(AudioPreviewState.BLOCKED_BY_SCHEDULED_PLAYBACK, previews.state.value)
+            previewJob.cancel()
+            withTimeout(5_000) { previews.state.first { it == AudioPreviewState.IDLE } }
+            assertFalse(scheduled.isCompleted)
+
+            previews.play(File("after-cancellation.audio"))
+            assertEquals(AudioPreviewState.IDLE, previews.state.value)
+        } finally {
+            previewJob.cancel()
+            finishScheduled.complete(Unit)
         }
     }
 

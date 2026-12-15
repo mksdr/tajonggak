@@ -26,6 +26,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -64,6 +65,28 @@ class AudioAssetRepositoryUnitTest {
     @After
     fun tearDown() {
         tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun failedTransactionRestoresExactBellSnapshot() = runBlocking {
+        val original = BellEntity(name = "첫 종소리", hour = 8, minute = 0, daysMask = 0)
+        val first = original.copy(id = bellDao.insert(original))
+        val secondBell = original.copy(name = "둘째 종소리")
+        val second = secondBell.copy(id = bellDao.insert(secondBell))
+        val failure = IOException("transaction failed")
+
+        val thrown = runCatching {
+            transactionRunner.runInTransaction<Unit> {
+                bellDao.update(first.copy(name = "변경된 종소리"))
+                bellDao.delete(second.id)
+                bellDao.insert(original.copy(name = "롤백될 종소리"))
+                throw failure
+            }
+        }.exceptionOrNull()
+
+        assertSame(failure, thrown)
+        assertEquals(listOf(first, second), bellDao.observeAll().first())
+        assertEquals(second.id + 1, bellDao.insert(original.copy(name = "새 종소리")))
     }
 
     @Test

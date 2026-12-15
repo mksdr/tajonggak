@@ -5,15 +5,25 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
 
 internal class InMemoryBellDao : BellDao {
+    data class Snapshot(val rows: Map<Long, BellEntity>, val nextId: Long)
+
     private var nextId = 1L
     private val rows = LinkedHashMap<Long, BellEntity>()
     private val stream = MutableStateFlow<List<BellEntity>>(emptyList())
 
     private fun publish() {
         stream.value = rows.values.sortedWith(compareBy({ it.hour }, { it.minute }, { it.id }))
+    }
+
+    fun snapshot(): Snapshot = synchronized(rows) { Snapshot(LinkedHashMap(rows), nextId) }
+
+    fun restore(snapshot: Snapshot) = synchronized(rows) {
+        rows.clear()
+        rows.putAll(snapshot.rows)
+        nextId = snapshot.nextId
+        publish()
     }
 
     fun seed(entity: BellEntity): Long = synchronized(rows) {
@@ -191,14 +201,12 @@ internal class FakeTransactionRunner(
 ) : DatabaseTransactionRunner {
     override suspend fun <T> runInTransaction(block: suspend () -> T): T {
         val audioSnapshot = audioAssetDao.snapshot()
-        val bellsSnapshot = bellDao.observeAll().first()
+        val bellsSnapshot = bellDao.snapshot()
         return try {
             block()
         } catch (error: Throwable) {
             audioAssetDao.restore(audioSnapshot)
-            for (bell in bellsSnapshot) {
-                bellDao.update(bell)
-            }
+            bellDao.restore(bellsSnapshot)
             throw error
         }
     }

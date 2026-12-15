@@ -46,6 +46,11 @@ internal class AudioPreviewPlayer(
             customFallback = BellAudioFallback.NONE
         )
         val request = synchronized(lock) {
+            if (previewState.value == AudioPreviewState.BLOCKED_BY_SCHEDULED_PLAYBACK) {
+                val previousReset = current
+                current = null
+                previousReset?.cancel()
+            }
             val job = scope.launch(start = CoroutineStart.LAZY) {
                 val owner = coroutineContext.job
                 val result = try {
@@ -68,11 +73,23 @@ internal class AudioPreviewPlayer(
                 )
             }
 
-            if (!coordinator.registerPreview(job)) {
+            val scheduledFinished = coordinator.registerPreview(job)
+            if (scheduledFinished != null) {
                 job.cancel()
-                current = null
+                val reset = scope.launch(start = CoroutineStart.LAZY) {
+                    scheduledFinished.await()
+                }
+                current = reset
                 previewState.value = AudioPreviewState.BLOCKED_BY_SCHEDULED_PLAYBACK
-                return
+                reset.invokeOnCompletion {
+                    synchronized(lock) {
+                        if (current === reset) {
+                            current = null
+                            previewState.value = AudioPreviewState.IDLE
+                        }
+                    }
+                }
+                return@synchronized reset
             }
             current = job
             previewState.value = AudioPreviewState.PREPARING

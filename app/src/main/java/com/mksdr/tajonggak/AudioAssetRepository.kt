@@ -2,6 +2,7 @@ package com.mksdr.tajonggak
 
 import android.content.ContentResolver
 import android.net.Uri
+import android.util.Log
 import androidx.room.RoomDatabase
 import androidx.room.withTransaction
 import java.io.File
@@ -56,7 +57,13 @@ internal class AudioAssetRepository(
     private val uriOpener: AudioUriOpener? = null,
     private val bellMutationLock: Mutex? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val nowMillis: () -> Long = { System.currentTimeMillis() }
+    private val nowMillis: () -> Long = { System.currentTimeMillis() },
+    private val onPlaybackFileUnavailable: (assetId: Long, availability: AudioFileAvailability) -> Unit = { assetId, availability ->
+        Log.w(
+            "AudioAssetRepository",
+            "사용자 지정 음원 파일을 읽을 수 없습니다 (assetId=$assetId, availability=$availability)."
+        )
+    }
 ) {
     private val mutationMutex = Mutex()
     private val cleanupMutex = Mutex()
@@ -426,9 +433,12 @@ internal class AudioAssetRepository(
     suspend fun playbackClip(assetId: Long): PlaybackClip? = mutationMutex.withLock {
         withContext(ioDispatcher) {
             val asset = audioAssetDao.find(assetId) ?: return@withContext null
-            val readable = fileStore.resolveReadableFile(asset.storageKey) as? AudioFileAvailability.Readable
-                ?: return@withContext null
-            PlaybackClip(readable.file, asset.startOffsetMillis, asset.playbackDurationMillis)
+            val availability = fileStore.resolveReadableFile(asset.storageKey)
+            if (availability !is AudioFileAvailability.Readable) {
+                onPlaybackFileUnavailable(asset.id, availability)
+                return@withContext null
+            }
+            PlaybackClip(availability.file, asset.startOffsetMillis, asset.playbackDurationMillis)
         }
     }
 
