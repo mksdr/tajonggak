@@ -1456,27 +1456,58 @@ class BellRepositoryTest {
             withTimeout(10_000) { jobService.awaitWork() }
             reopen()
 
-            assertEquals(listOf(false), finishCalls.toList())
+            // First pass retires the elapsed 08:00 bells, does NOT re-arm inWindowOnce,
+            // and requests reschedule (true) because inWindowOnce is still inside its 60s window!
+            assertEquals(listOf(true), finishCalls.toList())
             assertFalse(checkNotNull(db.bells().find(strandedOnce.id)).isEnabled)
             val nextRepeat = checkNotNull(db.bells().find(strandedRepeat.id))
             assertTrue(nextRepeat.isEnabled)
             assertTrue(nextRepeat.revision > strandedRepeatRev)
-            // In-window bell is NOT re-armed by delivery recovery (rearmInDeliveryWindow = false).
+            assertTrue(checkNotNull(db.bells().find(inWindowOnce.id)).isEnabled)
             assertFalse((inWindowOnce.id to inWindowRev) in alarms.active)
             assertFalse((strandedOnce.id to strandedOnceRev) in alarms.active)
             assertEquals(setOf(strandedRepeat.id to nextRepeat.revision), alarms.active.keys)
 
+            // Rescheduled pass after 08:01's 60s window elapses retires inWindowOnce and finishes with false.
+            now = ZonedDateTime.parse("2026-12-14T08:02:05+09:00[Asia/Seoul]")
+            assertTrue(jobService.startRecovery(repository) { finishCalls += it })
+            withTimeout(10_000) { jobService.awaitWork() }
+            reopen()
+
+            assertEquals(listOf(true, false), finishCalls.toList())
+            assertFalse(checkNotNull(db.bells().find(inWindowOnce.id)).isEnabled)
+
             val expectedService = ComponentName(context, BellDeliveryRecoveryJobService::class.java)
             val scheduled = mutableMapOf<Int, JobInfo>()
+            val baseTrigger = 1_000_000L
+            // Pre-trigger escalation delays until trigger + 60s (> 60s from enqueue time).
+            assertTrue(
+                BellDeliveryRecoveryJobService.enqueue(
+                    context = context,
+                    triggerAtMillis = baseTrigger,
+                    currentTimeMillis = baseTrigger - 5_000L
+                ) { info ->
+                    scheduled[info.id] = info
+                    JobScheduler.RESULT_SUCCESS
+                }
+            )
+            val preTriggerJob = scheduled.getValue(DELIVERY_RECOVERY_JOB_ID)
+            assertEquals(expectedService, preTriggerJob.service)
+            assertTrue(preTriggerJob.isPersisted)
+            assertEquals(65_000L, preTriggerJob.minLatencyMillis)
+            assertEquals(65_000L + DELIVERY_RECOVERY_DEADLINE_SLACK_MILLIS, preTriggerJob.maxExecutionDelayMillis)
+
+            // Unknown trigger falls back to 60s minimum latency.
             assertTrue(BellDeliveryRecoveryJobService.enqueue(context) { info ->
                 scheduled[info.id] = info
                 JobScheduler.RESULT_SUCCESS
             })
-            val jobInfo = scheduled.getValue(DELIVERY_RECOVERY_JOB_ID)
-            assertEquals(expectedService, jobInfo.service)
-            assertTrue(jobInfo.isPersisted)
-            assertEquals(DELIVERY_WINDOW_MILLIS, jobInfo.minLatencyMillis)
-            assertEquals(DELIVERY_RECOVERY_DEADLINE_MILLIS, jobInfo.maxExecutionDelayMillis)
+            val defaultJob = scheduled.getValue(DELIVERY_RECOVERY_JOB_ID)
+            assertEquals(DELIVERY_WINDOW_MILLIS, defaultJob.minLatencyMillis)
+            assertEquals(
+                DELIVERY_WINDOW_MILLIS + DELIVERY_RECOVERY_DEADLINE_SLACK_MILLIS,
+                defaultJob.maxExecutionDelayMillis
+            )
 
             val scheduler = context.getSystemService(JobScheduler::class.java)!!
             try {

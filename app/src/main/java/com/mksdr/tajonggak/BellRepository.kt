@@ -22,7 +22,8 @@ internal data class BellUpdate(val bell: BellItem, val rescheduled: Boolean)
 
 internal data class ReconcileResult(
     val blockedIds: List<Long>,
-    val newlyBlockedIds: List<Long>
+    val newlyBlockedIds: List<Long>,
+    val deferredInWindowIds: List<Long> = emptyList()
 )
 
 internal sealed interface DeliveryInspection {
@@ -383,6 +384,7 @@ internal class BellRepository(
         }
         val blockedIds = mutableListOf<Long>()
         val newlyBlockedIds = mutableListOf<Long>()
+        val deferredInWindowIds = mutableListOf<Long>()
         for (id in bellIds) {
             currentCoroutineContext().ensureActive()
             change {
@@ -392,21 +394,27 @@ internal class BellRepository(
                         bell = bell,
                         rearmInDeliveryWindow = rearmInDeliveryWindow,
                         blockedIds = blockedIds,
-                        newlyBlockedIds = newlyBlockedIds
+                        newlyBlockedIds = newlyBlockedIds,
+                        deferredInWindowIds = deferredInWindowIds
                     )
                     bell.failureReason == ScheduleFailureReason.PERMISSION_DENIED ->
                         reconcilePermissionBlockedBell(bell = bell, blockedIds = blockedIds)
                 }
             }
         }
-        return ReconcileResult(blockedIds = blockedIds, newlyBlockedIds = newlyBlockedIds)
+        return ReconcileResult(
+            blockedIds = blockedIds,
+            newlyBlockedIds = newlyBlockedIds,
+            deferredInWindowIds = deferredInWindowIds
+        )
     }
 
     private suspend fun reconcileActiveBell(
         bell: BellEntity,
         rearmInDeliveryWindow: Boolean,
         blockedIds: MutableList<Long>,
-        newlyBlockedIds: MutableList<Long>
+        newlyBlockedIds: MutableList<Long>,
+        deferredInWindowIds: MutableList<Long>
     ) {
         // The receiver/service handles this occurrence and any attempt to schedule its successor.
         if (isDeliveryProtected(BellDelivery(bell.id, bell.revision))) return
@@ -455,7 +463,10 @@ internal class BellRepository(
             expired -> register(bell, currentNow)
             // After boot or permission restoration, even an in-window occurrence needs a new alarm.
             rearmInDeliveryWindow -> rearm(bell, trigger)
-            else -> bell
+            else -> {
+                deferredInWindowIds += bell.id
+                bell
+            }
         }
         if (reconciled.failureReason == ScheduleFailureReason.PERMISSION_DENIED) {
             blockedIds += reconciled.id

@@ -1469,6 +1469,34 @@ class BellRepositoryUnitTest {
         assertFalse(isBootCompletedAction(null))
     }
 
+    @Test
+    fun deliveryRecoveryDelayAndDeferredInWindowReconcileHandlePreTriggerAndInWindowBells() = runBlocking {
+        val triggerMillis = 1_000_000L
+        // Pre-trigger escalation waits past trigger + 60s (> 60s total).
+        assertEquals(65_000L, deliveryRecoveryDelayMillis(triggerMillis, triggerMillis - 5_000L))
+        // Mid-window escalation waits only the remaining portion of the 60s window.
+        assertEquals(45_000L, deliveryRecoveryDelayMillis(triggerMillis, triggerMillis + 15_000L))
+        // Already-expired occurrence schedules immediately.
+        assertEquals(0L, deliveryRecoveryDelayMillis(triggerMillis, triggerMillis + 70_000L))
+        // Unknown trigger falls back to 60s.
+        assertEquals(DELIVERY_WINDOW_MILLIS, deliveryRecoveryDelayMillis(null, triggerMillis))
+
+        // Reconcile with rearmInDeliveryWindow=false reports unprotected in-window bells in deferredInWindowIds.
+        val bell = repository.add("창 내 미정리", 8, 0, emptySet())
+        alarms.active.clear()
+        now = ZonedDateTime.parse("2026-12-14T08:00:30+09:00[Asia/Seoul]")
+        val firstPass = repository.reconcile(rearmInDeliveryWindow = false)
+        assertEquals(listOf(bell.id), firstPass.deferredInWindowIds)
+        assertTrue(alarms.active.isEmpty())
+        assertTrue(checkNotNull(dao.find(bell.id)).isEnabled)
+
+        // Once the 60s window expires, reconcile retires the bell and deferredInWindowIds is empty.
+        now = ZonedDateTime.parse("2026-12-14T08:01:00+09:00[Asia/Seoul]")
+        val secondPass = repository.reconcile(rearmInDeliveryWindow = false)
+        assertTrue(secondPass.deferredInWindowIds.isEmpty())
+        assertFalse(checkNotNull(dao.find(bell.id)).isEnabled)
+    }
+
     private class FakeBellDao : BellDao {
         private var nextId = 1L
         private val rows = LinkedHashMap<Long, BellEntity>()

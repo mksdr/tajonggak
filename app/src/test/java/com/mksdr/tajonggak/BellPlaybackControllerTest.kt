@@ -83,7 +83,7 @@ class BellPlaybackControllerTest {
         },
         retirementMaxAttempts: Int = 3,
         retirementRetryDelayMillis: Long = 0L,
-        onDurableRecoveryNeeded: () -> Unit = {}
+        onDurableRecoveryNeeded: (Long?) -> Unit = {}
     ): BellPlaybackController = BellPlaybackController(
         repository = repository,
         audioPlayer = audioPlayer,
@@ -1001,11 +1001,15 @@ class BellPlaybackControllerTest {
         assertEquals(1, withTimeout(5_000) { initDone.await() })
 
         // Case 1: Transient DB error fails once, succeeds on retry while keeping delivery protected.
+        val audioPlayCalls1 = AtomicInteger(0)
         val transientAttempts = AtomicInteger(0)
         val durableEscalations1 = AtomicInteger(0)
         val transientDone = CompletableDeferred<Int>()
         val controller1 = createController(
-            ScriptedAudioPlayer { _, _, _ -> error("Should not play older bell") },
+            ScriptedAudioPlayer { _, _, _ ->
+                audioPlayCalls1.incrementAndGet()
+                throw AssertionError("Should not play older bell")
+            },
             idleSignal = transientDone,
             retireDelivery = { delivery ->
                 assertTrue(repository.hasProtectedDelivery(delivery))
@@ -1020,18 +1024,24 @@ class BellPlaybackControllerTest {
         )
         controller1.onStartCommand(1, transientFailBell.delivery())
         assertEquals(1, withTimeout(5_000) { transientDone.await() })
+        assertEquals(0, audioPlayCalls1.get())
         assertEquals(2, transientAttempts.get())
         assertEquals(0, durableEscalations1.get())
         assertTrue(checkNotNull(dao.find(transientFailBell.id)).revision > transientFailBell.revision)
         assertEquals(0, repository.activeProtectedDeliveryCount())
 
         // Case 2: Persistent DB error exhausts retries and triggers durable recovery BEFORE releasing lease.
+        val audioPlayCalls2 = AtomicInteger(0)
         val persistentAttempts = AtomicInteger(0)
         var protectedDuringEscalation = false
+        var escalatedTrigger: Long? = null
         val durableEscalations2 = AtomicInteger(0)
         val persistentDone = CompletableDeferred<Int>()
         val controller2 = createController(
-            ScriptedAudioPlayer { _, _, _ -> error("Should not play older bell") },
+            ScriptedAudioPlayer { _, _, _ ->
+                audioPlayCalls2.incrementAndGet()
+                throw AssertionError("Should not play older bell")
+            },
             idleSignal = persistentDone,
             retireDelivery = { delivery ->
                 persistentAttempts.incrementAndGet()
@@ -1040,15 +1050,18 @@ class BellPlaybackControllerTest {
             },
             retirementMaxAttempts = 3,
             retirementRetryDelayMillis = 0L,
-            onDurableRecoveryNeeded = {
+            onDurableRecoveryNeeded = { triggerAtMillis ->
                 protectedDuringEscalation = repository.hasProtectedDelivery(persistentFailBell.delivery())
+                escalatedTrigger = triggerAtMillis
                 durableEscalations2.incrementAndGet()
             }
         )
         controller2.onStartCommand(1, persistentFailBell.delivery())
         assertEquals(1, withTimeout(5_000) { persistentDone.await() })
+        assertEquals(0, audioPlayCalls2.get())
         assertEquals(3, persistentAttempts.get())
         assertEquals(1, durableEscalations2.get())
+        assertEquals(t0.toInstant().toEpochMilli(), escalatedTrigger)
         assertTrue(protectedDuringEscalation)
         assertEquals(0, repository.activeProtectedDeliveryCount())
     }

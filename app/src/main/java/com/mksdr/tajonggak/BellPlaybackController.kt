@@ -22,7 +22,7 @@ internal class BellPlaybackController(
     },
     private val retirementMaxAttempts: Int = 3,
     private val retirementRetryDelayMillis: Long = 250L,
-    private val onDurableRecoveryNeeded: () -> Unit = {}
+    private val onDurableRecoveryNeeded: (triggerAtMillis: Long?) -> Unit = {}
 ) {
     private class PreemptedCancellationException :
         CancellationException("Preempted by a later scheduled bell")
@@ -170,12 +170,14 @@ internal class BellPlaybackController(
         scope.launch {
             var transferredOwnership = false
             var silentConsumeSelf = false
-            val drainedForSilentConsume = mutableListOf<BellDelivery>()
+            var selfTriggerAtMillis: Long? = null
+            val drainedForSilentConsume = mutableListOf<QueuedBell>()
             var watermarkToRecord: Long? = null
             try {
                 val inspection = evaluateWithRetry(delivery)
                 if (inspection is DeliveryInspection.Playable) {
                     val trigger = inspection.triggerAtMillis
+                    selfTriggerAtMillis = trigger
                     val currentTime = repository.currentTimeMillis()
                     val watermark = repository.latestHandledTriggerAtMillis()
 
@@ -214,9 +216,7 @@ internal class BellPlaybackController(
                                         (queueClockMovedBack ||
                                             (currentQueueTrigger != null && currentQueueTrigger < trigger))
                                     ) {
-                                        for (queued in pendingQueue) {
-                                            drainedForSilentConsume += queued.delivery
-                                        }
+                                        drainedForSilentConsume += pendingQueue
                                         pendingQueue.clear()
                                         pendingCleanups += drainedForSilentConsume.size
                                     }
@@ -258,10 +258,10 @@ internal class BellPlaybackController(
                 }
                 leaseToRelease?.let(repository::releaseServiceDelivery)
                 if (silentConsumeSelf) {
-                    launchSilentConsumeTask(delivery)
+                    launchSilentConsumeTask(delivery, selfTriggerAtMillis)
                 }
                 for (drained in drainedForSilentConsume) {
-                    launchSilentConsumeTask(drained)
+                    launchSilentConsumeTask(drained.delivery, drained.triggerAtMillis)
                 }
                 stopId?.let(onIdle)
             }
@@ -300,14 +300,14 @@ internal class BellPlaybackController(
                 // Wait until playback and audio resource release complete before starting the next bell.
                 playbackJob.join()
 
-                var toSilentConsume: BellDelivery? = null
+                var toSilentConsume: QueuedBell? = null
                 var leaseToRelease: Long? = null
                 synchronized(stateLock) {
                     if (activePlayback === active) {
                         activePlayback = null
                     }
                     if (!destroyed && active.preempted && !active.handledInDb) {
-                        toSilentConsume = active.delivery
+                        toSilentConsume = QueuedBell(active.delivery, active.triggerAtMillis)
                         pendingCleanups += 1
                     } else {
                         trackedDeliveries.remove(active.delivery)
@@ -315,7 +315,7 @@ internal class BellPlaybackController(
                     }
                 }
                 leaseToRelease?.let(repository::releaseServiceDelivery)
-                toSilentConsume?.let(::launchSilentConsumeTask)
+                toSilentConsume?.let { launchSilentConsumeTask(it.delivery, it.triggerAtMillis) }
             }
         } finally {
             var stopId: Int? = null
@@ -356,7 +356,7 @@ internal class BellPlaybackController(
         }
 
         if (result == BellAudioPlayResult.UNAVAILABLE && !active.handledInDb && !active.preempted) {
-            if (retireWithRetry(active.delivery)) {
+            if (retireWithRetry(active.delivery, active.triggerAtMillis)) {
                 active.handledInDb = true
             }
         }
@@ -376,11 +376,14 @@ internal class BellPlaybackController(
                 }
             }
         }
-        escalateDurableRecovery()
+        escalateDurableRecovery(triggerAtMillis = null)
         return null
     }
 
-    private suspend fun retireWithRetry(delivery: BellDelivery): Boolean {
+    private suspend fun retireWithRetry(
+        delivery: BellDelivery,
+        triggerAtMillis: Long?
+    ): Boolean {
         val attempts = retirementMaxAttempts.coerceAtLeast(1)
         repeat(attempts) { attempt ->
             try {
@@ -395,13 +398,13 @@ internal class BellPlaybackController(
                 }
             }
         }
-        escalateDurableRecovery()
+        escalateDurableRecovery(triggerAtMillis)
         return false
     }
 
-    private fun escalateDurableRecovery() {
+    private fun escalateDurableRecovery(triggerAtMillis: Long?) {
         try {
-            onDurableRecoveryNeeded()
+            onDurableRecoveryNeeded(triggerAtMillis)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -409,7 +412,10 @@ internal class BellPlaybackController(
         }
     }
 
-    private fun launchSilentConsumeTask(delivery: BellDelivery) {
+    private fun launchSilentConsumeTask(
+        delivery: BellDelivery,
+        triggerAtMillis: Long?
+    ) {
         val shouldLaunch = synchronized(stateLock) {
             if (destroyed) {
                 pendingCleanups -= 1
@@ -423,7 +429,7 @@ internal class BellPlaybackController(
 
         scope.launch {
             try {
-                retireWithRetry(delivery)
+                retireWithRetry(delivery, triggerAtMillis)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } finally {

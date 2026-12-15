@@ -50,12 +50,19 @@ class BellPlaybackService : Service() {
 
     private fun getOrCreateController(): BellPlaybackController {
         controller?.let { return it }
+        val repository = (application as BellApplication).repository
         return BellPlaybackController(
-            repository = (application as BellApplication).repository,
+            repository = repository,
             audioPlayer = createAndroidBellAudioPlayer(applicationContext),
             scope = scope,
             onIdle = { startId -> stopSelf(startId) },
-            onDurableRecoveryNeeded = { BellDeliveryRecoveryJobService.enqueue(applicationContext) }
+            onDurableRecoveryNeeded = { triggerAtMillis ->
+                BellDeliveryRecoveryJobService.enqueue(
+                    context = applicationContext,
+                    triggerAtMillis = triggerAtMillis,
+                    currentTimeMillis = repository.currentTimeMillis()
+                )
+            }
         ).also { controller = it }
     }
 
