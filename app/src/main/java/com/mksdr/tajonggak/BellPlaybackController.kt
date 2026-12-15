@@ -10,7 +10,9 @@ import kotlinx.coroutines.launch
 
 internal class BellPlaybackController(
     private val repository: BellRepository,
+    private val audioAssets: AudioAssetRepository,
     private val audioPlayer: BellAudioPlayer,
+    private val playbackCoordinator: PlaybackCoordinator,
     private val scope: CoroutineScope,
     private val playbackDurationMillis: Long = DEFAULT_PLAYBACK_DURATION_MILLIS,
     private val onIdle: (latestStartId: Int) -> Unit,
@@ -333,21 +335,25 @@ internal class BellPlaybackController(
 
     private suspend fun runSinglePlayback(active: ActivePlayback) {
         val result = try {
-            audioPlayer.play(
-                spec = BellPlaybackSpec(durationMillis = playbackDurationMillis),
-                onReadyToStart = {
-                    val outcome = repository.consumeForPlayback(
-                        id = active.delivery.id,
-                        revision = active.delivery.revision
-                    )
-                    active.handledInDb = true
-                    outcome == ConsumeOutcome.PLAYABLE && !active.preempted
-                },
-                canStartNow = {
-                    !active.preempted &&
-                        repository.isWithinPlaybackWindow(active.triggerAtMillis)
-                }
-            )
+            val bell = repository.findForPlayback(active.delivery) ?: return
+            val spec = playbackSpec(bell)
+            playbackCoordinator.playScheduled {
+                audioPlayer.play(
+                    spec = spec,
+                    onReadyToStart = {
+                        val outcome = repository.consumeForPlayback(
+                            id = active.delivery.id,
+                            revision = active.delivery.revision
+                        )
+                        active.handledInDb = true
+                        outcome == ConsumeOutcome.PLAYABLE && !active.preempted
+                    },
+                    canStartNow = {
+                        !active.preempted &&
+                            repository.isWithinPlaybackWindow(active.triggerAtMillis)
+                    }
+                )
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -360,6 +366,24 @@ internal class BellPlaybackController(
                 active.handledInDb = true
             }
         }
+    }
+
+    private suspend fun playbackSpec(bell: BellEntity): BellPlaybackSpec {
+        val fallback = BellPlaybackSpec(durationMillis = playbackDurationMillis, volumePercent = bell.volume)
+        val assetId = bell.audioAssetId ?: return fallback
+        val clip = try {
+            audioAssets.playbackClip(assetId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            onLogError("사용자 지정 음원을 조회하지 못했습니다.", error)
+            null
+        } ?: return fallback
+        return fallback.copy(
+            source = BellAudioSource.CustomFile(clip.file),
+            startOffsetMillis = clip.startOffsetMillis,
+            durationMillis = clip.durationMillis
+        )
     }
 
     private suspend fun evaluateWithRetry(delivery: BellDelivery): DeliveryInspection? {

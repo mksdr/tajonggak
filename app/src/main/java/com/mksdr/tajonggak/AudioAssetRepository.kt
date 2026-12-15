@@ -4,6 +4,7 @@ import android.content.ContentResolver
 import android.net.Uri
 import androidx.room.RoomDatabase
 import androidx.room.withTransaction
+import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
@@ -415,6 +416,21 @@ internal class AudioAssetRepository(
             val asset = audioAssetDao.find(assetId) ?: return@withContext AudioFileAvailability.Missing
             fileStore.resolveReadableFile(asset.storageKey)
         }
+
+    internal data class PlaybackClip(
+        val file: File,
+        val startOffsetMillis: Long,
+        val durationMillis: Long
+    )
+
+    suspend fun playbackClip(assetId: Long): PlaybackClip? = mutationMutex.withLock {
+        withContext(ioDispatcher) {
+            val asset = audioAssetDao.find(assetId) ?: return@withContext null
+            val readable = fileStore.resolveReadableFile(asset.storageKey) as? AudioFileAvailability.Readable
+                ?: return@withContext null
+            PlaybackClip(readable.file, asset.startOffsetMillis, asset.playbackDurationMillis)
+        }
+    }
 
     /**
      * Cleans up leftover `.tmp` files and orphan audio files not present in the database.
