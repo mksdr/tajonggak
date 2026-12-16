@@ -16,14 +16,15 @@ internal class BellFolderRepository(private val dao: BellFolderDao) {
 
     suspend fun create(name: String): Boolean {
         val trimmedName = name.trim()
-        if (trimmedName.isEmpty()) return false
+        if (trimmedName.isEmpty() || trimmedName == UNCLASSIFIED_BELLS_LABEL) return false
         dao.insert(BellFolder(name = trimmedName))
         return true
     }
 
     suspend fun rename(folderId: Long, name: String): Boolean {
         val trimmedName = name.trim()
-        return trimmedName.isNotEmpty() && dao.rename(folderId, trimmedName) > 0
+        if (trimmedName.isEmpty() || trimmedName == UNCLASSIFIED_BELLS_LABEL) return false
+        return dao.rename(folderId, trimmedName) > 0
     }
 
     suspend fun delete(folderId: Long): Boolean = dao.delete(folderId) > 0

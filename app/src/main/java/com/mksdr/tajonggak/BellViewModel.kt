@@ -1,6 +1,7 @@
 package com.mksdr.tajonggak
 
 import android.app.Application
+import android.database.sqlite.SQLiteConstraintException
 import android.database.sqlite.SQLiteException
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
@@ -174,11 +175,17 @@ class BellViewModel internal constructor(
         updateAccess(id, repository.setEnabled(id, enabled))
     }
 
-    internal fun createFolder(name: String) = changeFolder("폴더를 만들 수 없습니다.") {
+    internal fun createFolder(name: String) = changeFolder(
+        errorMessage = "폴더를 만들 수 없습니다.",
+        constraintErrorMessage = DUPLICATE_BELL_FOLDER_NAME_MESSAGE
+    ) {
         create(name)
     }
 
-    internal fun renameFolder(id: Long, name: String) = changeFolder("폴더 이름을 변경할 수 없습니다.") {
+    internal fun renameFolder(id: Long, name: String) = changeFolder(
+        errorMessage = "폴더 이름을 변경할 수 없습니다.",
+        constraintErrorMessage = DUPLICATE_BELL_FOLDER_NAME_MESSAGE
+    ) {
         rename(id, name)
     }
 
@@ -194,15 +201,21 @@ class BellViewModel internal constructor(
         _folderErrorMessage.value = null
     }
 
-    private fun changeFolder(errorMessage: String, action: suspend BellFolderRepository.() -> Boolean) {
+    private fun changeFolder(
+        errorMessage: String,
+        constraintErrorMessage: String = errorMessage,
+        action: suspend BellFolderRepository.() -> Boolean
+    ) {
         val repo = folderRepository ?: return
         viewModelScope.launch {
-            val saved = try {
-                repo.action()
+            val message = try {
+                if (repo.action()) null else errorMessage
+            } catch (_: SQLiteConstraintException) {
+                constraintErrorMessage
             } catch (_: SQLiteException) {
-                false
+                errorMessage
             }
-            if (!saved) _folderErrorMessage.value = errorMessage
+            if (message != null) _folderErrorMessage.value = message
         }
     }
 

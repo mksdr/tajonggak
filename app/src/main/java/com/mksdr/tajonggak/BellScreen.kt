@@ -536,7 +536,11 @@ private fun BellListContent(
                         }
                     }
                 }
-                val emptyMessage = if (onBack == null) "등록된 종소리가 없습니다" else "이 폴더에 종소리가 없습니다"
+                val emptyMessage = if (onStartAddBell != null) {
+                    "등록된 종소리가 없습니다"
+                } else {
+                    "이 폴더에 종소리가 없습니다"
+                }
                 Text(emptyMessage, style = MaterialTheme.typography.titleMedium)
                 if (onStartAddBell != null) Text("+ 버튼으로 새 종소리를 추가하세요.")
             }

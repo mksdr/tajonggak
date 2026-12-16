@@ -7,7 +7,13 @@ import androidx.room.Index
 import androidx.room.PrimaryKey
 import androidx.room.Relation
 
-@Entity(tableName = "bell_folders")
+internal const val UNCLASSIFIED_BELLS_LABEL = "미분류"
+internal const val DUPLICATE_BELL_FOLDER_NAME_MESSAGE = "이미 사용 중인 폴더 이름입니다."
+
+@Entity(
+    tableName = "bell_folders",
+    indices = [Index(value = ["name"], unique = true)]
+)
 internal data class BellFolder(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val name: String

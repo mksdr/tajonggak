@@ -28,13 +28,15 @@ class BellFolderRepositoryUnitTest {
     }
 
     @Test
-    fun folderNamesAreTrimmedAndBlankNamesAreRejected() = runBlocking {
+    fun folderNamesAreTrimmedAndBlankOrReservedNamesAreRejected() = runBlocking {
         val dao = FakeDao(emptyList())
         val repository = BellFolderRepository(dao)
 
         assertFalse(repository.create("  \t"))
+        assertFalse(repository.create(" 미분류 "))
         assertTrue(repository.create(" 학교 "))
         assertFalse(repository.rename(1L, "  "))
+        assertFalse(repository.rename(1L, " 미분류 "))
         assertTrue(repository.rename(1L, " 시간표 "))
         assertEquals(listOf("학교", "시간표"), dao.writtenNames)
     }

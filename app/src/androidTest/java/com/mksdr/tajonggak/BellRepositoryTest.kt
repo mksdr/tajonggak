@@ -7,6 +7,7 @@ import android.app.job.JobService
 import android.content.ComponentName
 import android.content.ContextWrapper
 import android.content.Intent
+import android.database.sqlite.SQLiteConstraintException
 import android.database.sqlite.SQLiteDatabase
 import android.os.Build
 import androidx.core.net.toUri
@@ -97,6 +98,23 @@ class BellRepositoryTest {
         repository.delete(bell.id)
         assertTrue(folders.contents.first().folderByBellId.isEmpty())
         assertEquals(firstFolder, folders.contents.first().folders.single().id)
+    }
+
+    @Test
+    fun duplicateFolderNamesAreRejectedAtTheDatabaseEvenWithConcurrentCreates() = runBlocking {
+        val folders = BellFolderRepository(db.bellFolders())
+        val results = listOf("학교", " 학교 ").map { name ->
+            async { runCatching { folders.create(name) } }
+        }.awaitAll()
+        assertEquals(1, results.count { it.getOrNull() == true })
+        assertEquals(1, results.count { it.exceptionOrNull() is SQLiteConstraintException })
+        val school = folders.contents.first().folders.single()
+
+        assertTrue(folders.create("집"))
+        assertTrue(folders.rename(school.id, " 학교 "))
+        val failedRename = runCatching { folders.rename(school.id, " 집 ") }
+        assertTrue(failedRename.exceptionOrNull() is SQLiteConstraintException)
+        assertEquals(setOf("학교", "집"), folders.contents.first().folders.map { it.name }.toSet())
     }
 
     @Test

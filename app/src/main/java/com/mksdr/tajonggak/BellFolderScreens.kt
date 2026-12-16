@@ -35,8 +35,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
-internal const val UNCLASSIFIED_BELLS_LABEL = "미분류"
-
 internal data class BellFolderActions(
     val onCreate: (String) -> Unit,
     val onRename: (Long, String) -> Unit,
@@ -109,6 +107,7 @@ internal fun BellFoldersScreen(
         BellFolderNameDialog(
             title = "폴더 만들기",
             initialName = "",
+            folders = folders,
             onDismiss = { creating = false },
             onSave = { name ->
                 creating = false
@@ -120,6 +119,8 @@ internal fun BellFoldersScreen(
         BellFolderNameDialog(
             title = "폴더 이름 변경",
             initialName = renamedFolder.name,
+            folders = folders,
+            editingFolderId = renamedFolder.id,
             onDismiss = { renameId = null },
             onSave = { name ->
                 renameId = null
@@ -147,10 +148,15 @@ internal fun BellFoldersScreen(
 private fun BellFolderNameDialog(
     title: String,
     initialName: String,
+    folders: List<BellFolder>,
+    editingFolderId: Long? = null,
     onDismiss: () -> Unit,
     onSave: (String) -> Unit
 ) {
     var name by rememberSaveable { mutableStateOf(initialName) }
+    val trimmedName = name.trim()
+    val duplicateName = trimmedName == UNCLASSIFIED_BELLS_LABEL ||
+        folders.any { it.id != editingFolderId && it.name == trimmedName }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
@@ -160,11 +166,17 @@ private fun BellFolderNameDialog(
                 onValueChange = { name = it },
                 label = { Text("폴더 이름") },
                 singleLine = true,
+                isError = duplicateName,
+                supportingText = if (duplicateName) {
+                    { Text(DUPLICATE_BELL_FOLDER_NAME_MESSAGE) }
+                } else null,
                 modifier = Modifier.fillMaxWidth()
             )
         },
         confirmButton = {
-            TextButton(onClick = { onSave(name) }, enabled = name.isNotBlank()) { Text("저장") }
+            TextButton(onClick = { onSave(trimmedName) }, enabled = trimmedName.isNotEmpty() && !duplicateName) {
+                Text("저장")
+            }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("취소") } }
     )

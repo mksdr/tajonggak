@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 4,
-    "identityHash": "7ed900d51dc1c95225d4012c469d7619",
+    "identityHash": "16b81b6332bd1591f92f101dcb8c8d17",
     "entities": [
       {
         "tableName": "bells",
@@ -213,7 +213,18 @@
           "columnNames": [
             "id"
           ]
-        }
+        },
+        "indices": [
+          {
+            "name": "index_bell_folders_name",
+            "unique": true,
+            "columnNames": [
+              "name"
+            ],
+            "orders": [],
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_bell_folders_name` ON `${TABLE_NAME}` (`name`)"
+          }
+        ]
       },
       {
         "tableName": "bell_folder_memberships",
@@ -277,7 +288,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '7ed900d51dc1c95225d4012c469d7619')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '16b81b6332bd1591f92f101dcb8c8d17')"
     ]
   }
 }

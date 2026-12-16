@@ -134,6 +134,9 @@ internal val MIGRATION_3_4 = object : Migration(3, 4) {
             """.trimIndent()
         )
         db.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS `index_bell_folders_name` ON `bell_folders` (`name`)"
+        )
+        db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS `bell_folder_memberships` (
                 `bellId` INTEGER NOT NULL,

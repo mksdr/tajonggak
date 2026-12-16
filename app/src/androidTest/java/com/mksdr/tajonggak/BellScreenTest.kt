@@ -109,7 +109,19 @@ class BellScreenTest {
         compose.onNodeWithText("폴더").performClick()
         createFolder("학교")
         createFolder("집")
+        compose.onNodeWithText("폴더 만들기").performClick()
+        compose.onNode(hasSetTextAction()).performTextReplacement(" 학교 ")
+        compose.onNodeWithText(DUPLICATE_BELL_FOLDER_NAME_MESSAGE).assertIsDisplayed()
+        compose.onNodeWithText("저장").assertIsNotEnabled()
+        compose.onNode(hasSetTextAction()).performTextReplacement(UNCLASSIFIED_BELLS_LABEL)
+        compose.onNodeWithText("저장").assertIsNotEnabled()
+        compose.onNodeWithText("취소").performClick()
+
         compose.onNodeWithContentDescription("학교 이름 변경").performClick()
+        compose.onNodeWithText("저장").assertIsEnabled()
+        compose.onNode(hasSetTextAction()).performTextReplacement("집")
+        compose.onNodeWithText(DUPLICATE_BELL_FOLDER_NAME_MESSAGE).assertIsDisplayed()
+        compose.onNodeWithText("저장").assertIsNotEnabled()
         compose.onNode(hasSetTextAction()).performTextReplacement("시간표")
         compose.onNodeWithText("저장").performClick()
         compose.onNodeWithText("뒤로").performClick()
@@ -126,6 +138,8 @@ class BellScreenTest {
 
         moveMorningBell("집")
         compose.onNodeWithText("아침 벨").assertDoesNotExist()
+        compose.onNodeWithText("이 폴더에 종소리가 없습니다").assertIsDisplayed()
+        compose.onNodeWithContentDescription("종소리 추가").assertDoesNotExist()
         compose.onNodeWithText("뒤로").performClick()
         compose.onNodeWithText("집").performClick()
         moveMorningBell(UNCLASSIFIED_BELLS_LABEL)
@@ -142,6 +156,12 @@ class BellScreenTest {
         compose.onNodeWithText(UNCLASSIFIED_BELLS_LABEL).performClick()
         compose.onNodeWithText("아침 벨").assertIsDisplayed()
         compose.onNodeWithText("저녁 벨").assertIsDisplayed()
+
+        moveMorningBell("시간표")
+        compose.onNodeWithContentDescription("저녁 벨 폴더로 이동").performScrollTo().performClick()
+        compose.onNode(hasText("시간표") and hasAnyAncestor(isDialog())).performClick()
+        compose.onNodeWithText("등록된 종소리가 없습니다").assertIsDisplayed()
+        compose.onNodeWithContentDescription("종소리 추가").assertIsDisplayed()
     }
 
     private fun createFolder(name: String) {

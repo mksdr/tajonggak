@@ -60,6 +60,7 @@ class BellViewModelTest {
         alarms: AlarmScheduler = denied,
         now: () -> ZonedDateTime = { ZonedDateTime.now() },
         prepare: suspend (BellRepository) -> Unit = {},
+        folderRepository: BellFolderRepository? = null,
         test: suspend BellViewModel.() -> Unit
     ) = runBlocking {
         try {
@@ -67,7 +68,7 @@ class BellViewModelTest {
                 withContext(Dispatchers.Main) {
                     val repository = BellRepository(db.bells(), alarms, now)
                     prepare(repository)
-                    val model = BellViewModel(app, SavedStateHandle(), repository)
+                    val model = BellViewModel(app, SavedStateHandle(), repository, folderRepository = folderRepository)
                     try {
                         model.test()
                     } finally {
@@ -85,6 +86,31 @@ class BellViewModelTest {
         release.countDown()
         viewModelScope.coroutineContext.job.children.toList().joinAll()
     }
+
+    @Test
+    fun movingBellToMissingFolderShowsErrorUntilDismissed() =
+        withViewModel(folderRepository = BellFolderRepository(db.bellFolders())) {
+            val bellId = db.bells().insert(BellEntity(name = "아침", hour = 8, minute = 0, daysMask = 0))
+            assertNull(folderErrorMessage.value)
+
+            moveBellToFolder(bellId, Long.MAX_VALUE)
+            finishActions()
+            assertEquals("종소리를 이동할 수 없습니다.", folderErrorMessage.value)
+
+            dismissFolderError()
+            assertNull(folderErrorMessage.value)
+        }
+
+    @Test
+    fun duplicateFolderConstraintShowsTheNameConflictMessage() =
+        withViewModel(folderRepository = BellFolderRepository(db.bellFolders())) {
+            createFolder("학교")
+            createFolder(" 학교 ")
+            finishActions()
+
+            assertEquals(DUPLICATE_BELL_FOLDER_NAME_MESSAGE, folderErrorMessage.value)
+            assertEquals("학교", folderContents.first().folders.single().name)
+        }
 
     @Test
     fun deleteWhileAddingDoesNotLeavePermissionDialogOpen() = withViewModel {
