@@ -52,7 +52,7 @@ class AudioAssetStorageInstrumentedTest {
 
     private fun openDb() {
         db = Room.databaseBuilder(context, BellDatabase::class.java, dbName)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
             .build()
         fileStore = AudioFileStore(File(storageRoot, AUDIO_ASSETS_DIRECTORY))
         audioRepo = AudioAssetRepository(

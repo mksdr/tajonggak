@@ -22,7 +22,8 @@ internal val SYSTEM_DEFAULT_AUDIO_SUMMARY: String =
 internal enum class AppDestination {
     BELL_LIST,
     AUDIO_LIBRARY,
-    AUDIO_PICKER
+    AUDIO_PICKER,
+    BELL_FOLDERS
 }
 
 internal enum class AudioLibraryMode {

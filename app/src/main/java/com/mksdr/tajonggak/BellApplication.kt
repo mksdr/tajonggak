@@ -23,7 +23,7 @@ class BellApplication : Application() {
 
     internal val database: BellDatabase by lazy {
         Room.databaseBuilder(this, BellDatabase::class.java, "bells.db")
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
             .build()
     }
 
@@ -37,6 +37,8 @@ class BellApplication : Application() {
             now = { ZonedDateTime.now() }
         )
     }
+
+    internal val bellFolderRepository by lazy { BellFolderRepository(database.bellFolders()) }
 
     internal val audioAssetRepository by lazy {
         AudioAssetRepository(
