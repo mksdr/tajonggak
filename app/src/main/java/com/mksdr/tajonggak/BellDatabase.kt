@@ -123,9 +123,44 @@ internal val MIGRATION_2_3 = object : Migration(2, 3) {
     }
 }
 
-@Database(entities = [BellEntity::class, AudioAssetEntity::class], version = 3, exportSchema = true)
+internal val MIGRATION_3_4 = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `bell_folders` (
+                `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                `name` TEXT NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS `index_bell_folders_name` ON `bell_folders` (`name`)"
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `bell_folder_memberships` (
+                `bellId` INTEGER NOT NULL,
+                `folderId` INTEGER NOT NULL,
+                PRIMARY KEY(`bellId`),
+                FOREIGN KEY(`bellId`) REFERENCES `bells`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                FOREIGN KEY(`folderId`) REFERENCES `bell_folders`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_bell_folder_memberships_folderId` ON `bell_folder_memberships` (`folderId`)"
+        )
+    }
+}
+
+@Database(
+    entities = [BellEntity::class, AudioAssetEntity::class, BellFolder::class, BellFolderMembership::class],
+    version = 4,
+    exportSchema = true
+)
 @TypeConverters(BellTypeConverters::class)
 internal abstract class BellDatabase : RoomDatabase() {
     abstract fun bells(): BellDao
     abstract fun audioAssets(): AudioAssetDao
+    abstract fun bellFolders(): BellFolderDao
 }

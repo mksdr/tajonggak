@@ -7,10 +7,12 @@ import android.app.job.JobService
 import android.content.ComponentName
 import android.content.ContextWrapper
 import android.content.Intent
+import android.database.sqlite.SQLiteConstraintException
 import android.database.sqlite.SQLiteDatabase
 import android.os.Build
 import androidx.core.net.toUri
 import androidx.room.Room
+import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.time.DayOfWeek
@@ -47,7 +49,7 @@ class BellRepositoryTest {
     @Before
     fun open() {
         db = Room.databaseBuilder(context, BellDatabase::class.java, file)
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
             .build()
         repository = BellRepository(db.bells(), alarms) { now }
     }
@@ -55,6 +57,89 @@ class BellRepositoryTest {
     private fun reopen() {
         db.close()
         open()
+    }
+
+    @Test
+    fun folderChangesPreserveTheOriginalAlarmAndPlaybackDelivery() = runBlocking {
+        val bell = repository.add("아침", 8, 0, emptySet(), volume = 63)
+        val original = checkNotNull(db.bells().find(bell.id))
+        val originalAlarms = alarms.active.toMap()
+        alarms.onSchedule = { _, _ -> error("Folder changes must not schedule an alarm") }
+        alarms.onCancel = { _, _ -> error("Folder changes must not cancel an alarm") }
+        var folders = BellFolderRepository(db.bellFolders())
+
+        assertTrue(folders.create("학교"))
+        assertTrue(folders.create("집"))
+        val folderIds = folders.contents.first().folders.associate { it.name to it.id }
+        val firstFolder = folderIds.getValue("학교")
+        val secondFolder = folderIds.getValue("집")
+        assertTrue(folders.moveBell(bell.id, firstFolder))
+        assertTrue(folders.rename(firstFolder, "등교"))
+        assertTrue(folders.moveBell(bell.id, secondFolder))
+        assertTrue(folders.moveBell(bell.id, null))
+        assertTrue(folders.moveBell(bell.id, secondFolder))
+        assertFalse(folders.moveBell(bell.id, Long.MAX_VALUE))
+
+        reopen()
+        folders = BellFolderRepository(db.bellFolders())
+        assertEquals(mapOf(bell.id to secondFolder), folders.contents.first().folderByBellId)
+        assertTrue(folders.delete(secondFolder))
+        assertEquals(emptyMap<Long, Long>(), folders.contents.first().folderByBellId)
+        assertEquals(original, db.bells().find(bell.id))
+        assertEquals(originalAlarms, alarms.active)
+
+        alarms.onSchedule = null
+        alarms.onCancel = null
+        now = now.plusMinutes(1)
+        assertEquals(original, repository.findForPlayback(BellDelivery(bell.id, original.revision)))
+        assertEquals(ConsumeOutcome.PLAYABLE, repository.consumeForPlayback(bell.id, original.revision))
+
+        assertTrue(folders.moveBell(bell.id, firstFolder))
+        repository.delete(bell.id)
+        assertTrue(folders.contents.first().folderByBellId.isEmpty())
+        assertEquals(firstFolder, folders.contents.first().folders.single().id)
+    }
+
+    @Test
+    fun duplicateFolderNamesAreRejectedAtTheDatabaseEvenWithConcurrentCreates() = runBlocking {
+        val folders = BellFolderRepository(db.bellFolders())
+        val results = listOf("학교", " 학교 ").map { name ->
+            async { runCatching { folders.create(name) } }
+        }.awaitAll()
+        assertEquals(1, results.count { it.getOrNull() == true })
+        assertEquals(1, results.count { it.exceptionOrNull() is SQLiteConstraintException })
+        val school = folders.contents.first().folders.single()
+
+        assertTrue(folders.create("집"))
+        assertTrue(folders.rename(school.id, " 학교 "))
+        val failedRename = runCatching { folders.rename(school.id, " 집 ") }
+        assertEquals(SQLiteConstraintException::class.java, failedRename.exceptionOrNull()?.javaClass)
+        assertEquals(setOf("학교", "집"), folders.contents.first().folders.map { it.name }.toSet())
+    }
+
+    @Test
+    fun folderObservationIncludesMoreThanOneRoomBindBatchAndLargeMemberships() = runBlocking {
+        val folderDao = db.bellFolders()
+        val (firstFolderId, lastFolderId, lastBellId) = db.withTransaction {
+            val folderIds = (1..1001).map { i ->
+                folderDao.insert(BellFolder(name = "폴더 ${i.toString().padStart(4, '0')}"))
+            }
+            val firstFolder = folderIds.first()
+            val lastFolder = folderIds.last()
+            for (i in 1..1001) {
+                val bellId = db.bells().insert(BellEntity(name = "종소리 $i", hour = 8, minute = 0, daysMask = 0))
+                folderDao.saveMembership(BellFolderMembership(bellId, firstFolder))
+            }
+            val lastBell = db.bells().insert(BellEntity(name = "마지막", hour = 8, minute = 0, daysMask = 0))
+            folderDao.saveMembership(BellFolderMembership(lastBell, lastFolder))
+            Triple(firstFolder, lastFolder, lastBell)
+        }
+
+        val contents = BellFolderRepository(folderDao).contents.first()
+        assertEquals(1001, contents.folders.size)
+        assertEquals(1001, contents.folderByBellId.values.count { it == firstFolderId })
+        assertEquals(1002, contents.folderByBellId.size)
+        assertEquals(lastFolderId, contents.folderByBellId[lastBellId])
     }
 
     @After
@@ -1165,7 +1250,7 @@ class BellRepositoryTest {
             }
 
             val migratedDb = Room.databaseBuilder(context, BellDatabase::class.java, migrationFile)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
             try {
                 val migratedAlarms = TestAlarms()
@@ -1255,7 +1340,7 @@ class BellRepositoryTest {
             }
 
             val migratedDb = Room.databaseBuilder(context, BellDatabase::class.java, migrationFile)
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
             try {
                 val migratedAlarms = TestAlarms()
@@ -1676,6 +1761,7 @@ class BellRepositoryTest {
         @Volatile var permission = true
         @Volatile var interruptRegistration = false
         @Volatile var onSchedule: ((Long, Long) -> Unit)? = null
+        @Volatile var onCancel: ((Long, Long) -> Unit)? = null
 
         override fun canSchedule() = permission
 
@@ -1692,6 +1778,7 @@ class BellRepositoryTest {
         }
 
         override fun cancel(id: Long, revision: Long) {
+            onCancel?.invoke(id, revision)
             active.remove(id to revision)
         }
     }

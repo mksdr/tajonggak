@@ -1,6 +1,8 @@
 package com.mksdr.tajonggak
 
 import android.app.Application
+import android.database.sqlite.SQLiteConstraintException
+import android.database.sqlite.SQLiteException
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
@@ -32,7 +34,8 @@ class BellViewModel internal constructor(
     private val audioAssetsRepository: AudioAssetRepository? = null,
     createPreviewPlayer: ((CoroutineScope) -> AudioPreviewPlayer)? = null,
     private val resolveDisplayName: suspend (Uri) -> String = { uri -> queryAudioDisplayName(application, uri) },
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val folderRepository: BellFolderRepository? = null
 ) : AndroidViewModel(application) {
     constructor(application: Application, state: SavedStateHandle) : this(
         application = application,
@@ -46,7 +49,8 @@ class BellViewModel internal constructor(
                 scope = scope
             )
         },
-        resolveDisplayName = { uri -> queryAudioDisplayName(application, uri) }
+        resolveDisplayName = { uri -> queryAudioDisplayName(application, uri) },
+        folderRepository = application.bellFolderRepository
     )
 
     private val mutations = Mutex()
@@ -62,6 +66,10 @@ class BellViewModel internal constructor(
     val bells = repository.bells
     val pendingIds = state.getStateFlow("pendingIds", longArrayOf())
     val audioAssets: Flow<List<AudioAsset>> = audioAssetsRepository?.assets ?: emptyFlow()
+    internal val folderContents: Flow<BellFolderContents> = folderRepository?.contents ?: emptyFlow()
+
+    private val _folderErrorMessage = MutableStateFlow<String?>(null)
+    internal val folderErrorMessage = _folderErrorMessage.asStateFlow()
 
     private val _unavailableAudioAssets = MutableStateFlow<Map<Long, AudioFileAvailability>>(emptyMap())
     internal val unavailableAudioAssets: StateFlow<Map<Long, AudioFileAvailability>> =
@@ -165,6 +173,50 @@ class BellViewModel internal constructor(
 
     fun setEnabled(id: Long, enabled: Boolean) = mutate {
         updateAccess(id, repository.setEnabled(id, enabled))
+    }
+
+    internal fun createFolder(name: String) = changeFolder(
+        errorMessage = "폴더를 만들 수 없습니다.",
+        constraintErrorMessage = DUPLICATE_BELL_FOLDER_NAME_MESSAGE
+    ) {
+        create(name)
+    }
+
+    internal fun renameFolder(id: Long, name: String) = changeFolder(
+        errorMessage = "폴더 이름을 변경할 수 없습니다.",
+        constraintErrorMessage = DUPLICATE_BELL_FOLDER_NAME_MESSAGE
+    ) {
+        rename(id, name)
+    }
+
+    internal fun deleteFolder(id: Long) = changeFolder("폴더를 삭제할 수 없습니다.") {
+        delete(id)
+    }
+
+    internal fun moveBellToFolder(bellId: Long, folderId: Long?) = changeFolder("종소리를 이동할 수 없습니다.") {
+        moveBell(bellId, folderId)
+    }
+
+    internal fun dismissFolderError() {
+        _folderErrorMessage.value = null
+    }
+
+    private fun changeFolder(
+        errorMessage: String,
+        constraintErrorMessage: String = errorMessage,
+        action: suspend BellFolderRepository.() -> Boolean
+    ) {
+        val repo = folderRepository ?: return
+        viewModelScope.launch {
+            val message = try {
+                if (repo.action()) null else errorMessage
+            } catch (_: SQLiteConstraintException) {
+                constraintErrorMessage
+            } catch (_: SQLiteException) {
+                errorMessage
+            }
+            if (message != null) _folderErrorMessage.value = message
+        }
     }
 
     private fun updateAccess(id: Long, bell: BellItem?) {

@@ -39,6 +39,8 @@ class MainActivity : ComponentActivity() {
                     initialValue = AudioPreviewUiState()
                 )
                 val pendingIds by viewModel.pendingIds.collectAsStateWithLifecycle()
+                val folderContents by viewModel.folderContents.collectAsStateWithLifecycle(initialValue = null)
+                val folderErrorMessage by viewModel.folderErrorMessage.collectAsStateWithLifecycle()
                 BellScreen(
                     bells = bells,
                     audioAssets = audioAssets,
@@ -63,7 +65,16 @@ class MainActivity : ComponentActivity() {
                     onStopPreview = viewModel::stopPreview,
                     onDismissAudioError = viewModel::clearAudioError,
                     onConsumeBellAudioSelection = viewModel::consumePendingBellAudioSelection,
-                    onConsumeDeletedAudioAsset = viewModel::consumeDeletedAudioAssetEvent
+                    onConsumeDeletedAudioAsset = viewModel::consumeDeletedAudioAssetEvent,
+                    folderContents = folderContents,
+                    folderErrorMessage = folderErrorMessage,
+                    folderActions = BellFolderActions(
+                        onCreate = viewModel::createFolder,
+                        onRename = viewModel::renameFolder,
+                        onDelete = viewModel::deleteFolder,
+                        onMove = viewModel::moveBellToFolder,
+                        onDismissError = viewModel::dismissFolderError
+                    )
                 )
             }
         }

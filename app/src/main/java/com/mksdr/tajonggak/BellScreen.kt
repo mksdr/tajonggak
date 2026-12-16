@@ -1,5 +1,6 @@
 package com.mksdr.tajonggak
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -60,6 +61,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 private const val NO_ENTITY_ID_SENTINEL = -1L
+private const val UNCLASSIFIED_BELLS_SCOPE = 0L
 
 private val DayOfWeek.label: String
     get() = getDisplayName(TextStyle.SHORT, Locale.KOREAN)
@@ -209,13 +211,33 @@ internal fun BellScreen(
     onDismissAudioError: () -> Unit,
     onConsumeBellAudioSelection: (Long) -> Unit,
     onConsumeDeletedAudioAsset: (Long) -> Unit,
-    permissionModel: ExactAlarmPermissionModel = exactAlarmPermissionModel()
+    permissionModel: ExactAlarmPermissionModel = exactAlarmPermissionModel(),
+    folderContents: BellFolderContents? = null,
+    folderActions: BellFolderActions? = null,
+    folderErrorMessage: String? = null
 ) {
     var destination by rememberSaveable { mutableStateOf(AppDestination.BELL_LIST) }
+    var folderScope by rememberSaveable { mutableStateOf<Long?>(null) }
+    var moveBellId by rememberSaveable { mutableStateOf<Long?>(null) }
     var editorDraft by rememberSaveable(stateSaver = BellEditorDraftSaver) {
         mutableStateOf<BellEditorDraft?>(null)
     }
     val assetsById = remember(audioAssets) { audioAssets.associateBy { it.id } }
+    val activeFolder = folderContents?.folders?.firstOrNull { it.id == folderScope }
+    val openFolders = {
+        folderScope = null
+        destination = AppDestination.BELL_FOLDERS
+    }
+
+    LaunchedEffect(destination, folderScope, folderContents) {
+        if (
+            destination == AppDestination.BELL_LIST &&
+            folderScope != null && folderScope != UNCLASSIFIED_BELLS_SCOPE &&
+            folderContents != null && activeFolder == null
+        ) {
+            openFolders()
+        }
+    }
 
     LaunchedEffect(audioUiState.pendingBellAudioSelection) {
         val selection = audioUiState.pendingBellAudioSelection ?: return@LaunchedEffect
@@ -275,9 +297,34 @@ internal fun BellScreen(
                 onDismissError = onDismissAudioError
             )
         }
+        destination == AppDestination.BELL_FOLDERS && folderActions != null -> {
+            BellFoldersScreen(
+                folders = folderContents?.folders.orEmpty(),
+                onOpen = { folderId ->
+                    folderScope = folderId ?: UNCLASSIFIED_BELLS_SCOPE
+                    destination = AppDestination.BELL_LIST
+                },
+                onBack = { destination = AppDestination.BELL_LIST },
+                actions = folderActions
+            )
+        }
         else -> {
+            val scope = folderScope
+            val visibleBells = remember(scope, folderContents, bells) {
+                if (scope == null) bells
+                else folderContents?.bellsIn(scope.takeUnless { it == UNCLASSIFIED_BELLS_SCOPE }, bells).orEmpty()
+            }
+            val title = when (scope) {
+                null -> "종소리"
+                UNCLASSIFIED_BELLS_SCOPE -> UNCLASSIFIED_BELLS_LABEL
+                else -> activeFolder?.name ?: "폴더"
+            }
+            BackHandler(enabled = scope != null, onBack = openFolders)
             BellListContent(
-                bells = bells,
+                bells = visibleBells,
+                title = title,
+                onBack = if (scope != null) openFolders else null,
+                onOpenFolders = if (scope == null && folderActions != null) openFolders else null,
                 assetsById = assetsById,
                 unavailableAudioAssets = unavailableAudioAssets,
                 audioErrorMessage = if (editorDraft == null) audioUiState.errorMessage else null,
@@ -286,7 +333,7 @@ internal fun BellScreen(
                     onStopPreview()
                     destination = AppDestination.AUDIO_LIBRARY
                 },
-                onStartAddBell = {
+                onStartAddBell = if (scope == null || scope == UNCLASSIFIED_BELLS_SCOPE) ({
                     val defaultTime = LocalTime.now().plusMinutes(1)
                     editorDraft = BellEditorDraft(
                         editingBellId = null,
@@ -297,7 +344,7 @@ internal fun BellScreen(
                         audioAssetId = null,
                         volume = DEFAULT_BELL_VOLUME
                     )
-                },
+                }) else null,
                 onStartEditBell = { bell ->
                     editorDraft = BellEditorDraft(
                         editingBellId = bell.id,
@@ -311,9 +358,26 @@ internal fun BellScreen(
                 },
                 onToggle = onToggle,
                 onDelete = onDelete,
+                onMoveBell = if (folderActions != null && !folderContents?.folders.isNullOrEmpty()) {
+                    { bellId -> moveBellId = bellId }
+                } else null,
                 onSettings = onSettings,
                 onDismissAudioError = onDismissAudioError
             )
+
+            val bellToMove = bells.firstOrNull { it.id == moveBellId }
+            if (bellToMove != null && folderActions != null && folderContents != null) {
+                val currentFolderId = folderContents.folderByBellId[bellToMove.id]
+                MoveBellDialog(
+                    folders = folderContents.folders,
+                    currentFolderId = currentFolderId,
+                    onDismiss = { moveBellId = null },
+                    onMove = { folderId ->
+                        moveBellId = null
+                        if (folderId != currentFolderId) folderActions.onMove(bellToMove.id, folderId)
+                    }
+                )
+            }
 
             val currentDraft = editorDraft
             if (currentDraft != null) {
@@ -378,21 +442,32 @@ internal fun BellScreen(
     if (audioUiState.isImporting) {
         AudioImportLoadingDialog(onCancel = onCancelImportAudio)
     }
+    if (folderErrorMessage != null && folderActions != null) {
+        AlertDialog(
+            onDismissRequest = folderActions.onDismissError,
+            text = { Text(folderErrorMessage) },
+            confirmButton = { TextButton(onClick = folderActions.onDismissError) { Text("확인") } }
+        )
+    }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun BellListContent(
     bells: List<BellItem>,
+    title: String,
+    onBack: (() -> Unit)?,
+    onOpenFolders: (() -> Unit)?,
     assetsById: Map<Long, AudioAsset>,
     unavailableAudioAssets: Map<Long, AudioFileAvailability>,
     audioErrorMessage: String?,
     permissionModel: ExactAlarmPermissionModel,
     onOpenAudioLibrary: () -> Unit,
-    onStartAddBell: () -> Unit,
+    onStartAddBell: (() -> Unit)?,
     onStartEditBell: (BellItem) -> Unit,
     onToggle: (Long, Boolean) -> Unit,
     onDelete: (Long) -> Unit,
+    onMoveBell: ((Long) -> Unit)?,
     onSettings: () -> Unit,
     onDismissAudioError: () -> Unit
 ) {
@@ -400,8 +475,14 @@ private fun BellListContent(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("종소리") },
+                title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                navigationIcon = {
+                    if (onBack != null) TextButton(onClick = onBack) { Text("뒤로") }
+                },
                 actions = {
+                    if (onOpenFolders != null) {
+                        TextButton(onClick = onOpenFolders) { Text("폴더") }
+                    }
                     TextButton(
                         onClick = onOpenAudioLibrary,
                         modifier = Modifier
@@ -414,10 +495,12 @@ private fun BellListContent(
             )
         },
         floatingActionButton = {
-            FloatingActionButton(
-                onClick = onStartAddBell,
-                modifier = Modifier.semantics { contentDescription = "종소리 추가" }
-            ) { Text("+", style = MaterialTheme.typography.headlineMedium) }
+            if (onStartAddBell != null) {
+                FloatingActionButton(
+                    onClick = onStartAddBell,
+                    modifier = Modifier.semantics { contentDescription = "종소리 추가" }
+                ) { Text("+", style = MaterialTheme.typography.headlineMedium) }
+            }
         }
     ) { padding ->
         if (bells.isEmpty()) {
@@ -453,8 +536,13 @@ private fun BellListContent(
                         }
                     }
                 }
-                Text("등록된 종소리가 없습니다", style = MaterialTheme.typography.titleMedium)
-                Text("+ 버튼으로 새 종소리를 추가하세요.")
+                val emptyMessage = if (onStartAddBell != null) {
+                    "등록된 종소리가 없습니다"
+                } else {
+                    "이 폴더에 종소리가 없습니다"
+                }
+                Text(emptyMessage, style = MaterialTheme.typography.titleMedium)
+                if (onStartAddBell != null) Text("+ 버튼으로 새 종소리를 추가하세요.")
             }
         } else {
             LazyColumn(
@@ -621,10 +709,18 @@ private fun BellListContent(
                                 }
                                 ScheduleFailureReason.NONE -> Unit
                             }
-                            Row(
+                            FlowRow(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.End
                             ) {
+                                if (onMoveBell != null) {
+                                    TextButton(
+                                        onClick = { onMoveBell(bell.id) },
+                                        modifier = Modifier.semantics {
+                                            contentDescription = "${bell.name} 폴더로 이동"
+                                        }
+                                    ) { Text("폴더로 이동") }
+                                }
                                 if (bell.needsExactAlarmPermission) {
                                     TextButton(
                                         onClick = { onToggle(bell.id, false) },

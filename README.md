@@ -8,6 +8,7 @@
 ## 주요 기능
 
 - **종소리 등록 및 관리**: 이름, 24시간제 시각, 반복 요일, 음원, 개별 음량(0~100%)을 설정해 종소리를 추가·편집하고 스위치로 개별 활성/비활성화하거나 삭제할 수 있습니다.
+- **종소리 폴더**는 홈의 `폴더` 버튼에서 열 수 있습니다. 폴더를 만들거나 이름을 변경하고 삭제할 수 있으며, 폴더별 종소리와 `미분류`를 볼 수 있습니다. 종소리 카드의 `폴더로 이동`에서 목적지를 선택하세요. 폴더 수와 폴더당 종소리 수에는 앱에서 정한 제한이 없습니다.
 - **1회 및 매주 반복 지원**: 요일을 선택하지 않으면 가장 가까운 해당 시각에 한 번만 울린 뒤 자동으로 꺼지며, 요일을 선택하면 지정한 요일마다 매주 반복됩니다.
 - **사용자 지정 음원 가져오기(SAF) 및 0.1초 단위 구간 편집**:
   - 별도의 외부 저장소 권한 없이 Android Storage Access Framework(`ActivityResultContracts.OpenDocument`, `audio/*`)로 기기의 오디오 파일을 앱 내부 저장소로 가져옵니다.
@@ -19,10 +20,17 @@
   - 여러 종소리가 하나의 음원을 공유할 수 있으며, 사용 중인 음원을 삭제할 때는 영향을 받는 종소리 목록을 먼저 안내하고 확인 후 삭제합니다. 삭제가 확정되면 해당 종소리들은 시스템 기본 알람음으로 전환되며 개별 음량과 예약 상태는 유지됩니다.
   - 종소리 추가/편집 다이얼로그에서 `시스템 기본 알람음 · 5초` 또는 저장된 사용자 지정 음원을 선택하거나 새 음원을 바로 가져올 수 있습니다.
   - 종소리마다 **0~100% 개별 음량**(기본 100%)을 설정할 수 있습니다. 개별 음량은 시스템 기본 알람음과 사용자 지정 음원 모두에 동일하게 적용되며, 지각 곡선(`gain = (volume / 100)²`)으로 변환해 `MediaPlayer.setVolume()`에 반영합니다. **0% 무음** 설정도 허용되며 예약 시각에 소리 없이 회차가 정상 진행됩니다.
-- **Room 영속 저장 및 예약 정합성 관리**: 종소리 목록과 예약 상태(예약 시각, 리비전, 예약 실패 사유·대기 시각, 연결 음원 ID, 개별 음량) 및 음원 메타데이터를 Room 데이터베이스(`bells.db`, v3)에 저장하고, 리비전 검증과 60초 재생 허용 창을 통해 조기 수신·지연 만료·중복 재생을 방지합니다.
+- **Room 데이터베이스**(`bells.db`, v4)에 종소리 목록과 예약 상태(예약 시각, 리비전, 예약 실패 사유·대기 시각, 연결 음원 ID, 개별 음량), 음원 메타데이터, 폴더를 저장합니다. 리비전 검증과 60초 재생 허용 창을 통해 조기 수신·지연 만료·중복 재생을 방지합니다.
 - **Doze 대응 및 재부팅 복구**: `AlarmManager.setAlarmClock`을 사용해 Doze 모드에서도 정시에 종소리가 울리도록 예약하며, 기기 재부팅(`BOOT_COMPLETED`)·시각/시간대 변경·권한 상태 변경 시 `BellReconcileJobService` 계열의 영속 `JobScheduler` 작업(`BellBootJobService`·`BellTimeChangeJobService`·`BellExactAlarmPermissionJobService`)으로 활성 종소리를 복구합니다.
 - **포그라운드 서비스 기반 하이브리드 알람 재생**: 알람 수신 후 `BellReceiver`에서 인계 보호 토큰과 함께 `mediaPlayback` 포그라운드 서비스(`BellPlaybackService`)로 인계하고, `BellPlaybackController`·`BellAudioPlayer`(`prepareAsync()` 기반)가 `USAGE_ALARM` 스트림으로 설정된 음원과 음량을 재생한 뒤 모든 활성·대기·정리 작업이 끝나면 자동 종료합니다.
 - **정확한 알람 권한 관리**: Android 8–11(권한 불필요), Android 12/12L(`SCHEDULE_EXACT_ALARM`), Android 13+(`USE_EXACT_ALARM`)의 버전별 동작을 구분해 처리합니다. 권한 부족으로 예약에 실패한 종소리와 사용자가 직접 비활성화한 종소리·권한 외 실패 종소리를 구분해 저장하고, 설정 복귀·화면 재개·`ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED` 브로드캐스트 수신 시 유효한 권한 부족 종소리만 안전하게 복구합니다.
+
+## 종소리 폴더와 데이터 업그레이드
+
+- 홈에는 전체 종소리가 표시되며, 새 종소리와 이전 버전에서 가져온 종소리는 `미분류`에서도 볼 수 있습니다. 종소리 하나를 폴더 하나에 넣을 수 있으며, `폴더로 이동`에서 `미분류`를 선택하면 폴더에서 꺼낼 수 있습니다.
+- 폴더 이름은 앞뒤 공백을 제거해 저장하며 각 폴더에 다른 이름을 사용합니다. `미분류`는 기본 항목의 이름입니다.
+- 폴더를 삭제하면 소속 종소리는 `미분류`로 이동합니다. 폴더 생성·이름 변경·이동·삭제 전후로 종소리의 예약 시각, 활성화 상태, 리비전, 음원과 재생 동작은 유지됩니다.
+- v3→v4 비파괴 마이그레이션은 기존 종소리와 음원 데이터를 보존하고 폴더 및 소속 테이블을 추가합니다.
 
 ## 오디오 저장, 재생 및 폴백 정책
 
@@ -83,7 +91,7 @@
 │       └── commit-messages.yml                   # PR 커밋 메시지 검사
 ├── app/
 │   ├── build.gradle.kts                          # 앱 모듈 Gradle·Room·KSP 설정
-│   ├── schemas/                                  # Room 데이터베이스 스키마 스냅샷 (v1~v3)
+│   ├── schemas/                                  # Room 데이터베이스 스키마 스냅샷 (v1~v4)
 │   └── src/
 │       ├── main/
 │       │   ├── AndroidManifest.xml
@@ -94,6 +102,7 @@
 │       │       ├── BellApplication.kt            # Room DB, Repository, PlaybackCoordinator, BellAudio Looper 초기화
 │       │       ├── MainActivity.kt               # 진입점, 정확한 알람 설정·SAF 선택기 연동 및 ON_STOP 미리 듣기 중지
 │       │       ├── BellScreen.kt                 # Jetpack Compose 종소리 목록·추가/편집 다이얼로그 및 상태 저장(Saver)
+│       │       ├── BellFolderScreens.kt          # 폴더 탐색·관리 및 종소리 이동 UI
 │       │       ├── AudioScreens.kt               # 음원 라이브러리/선택·0.1초 구간 편집·가져오기 로딩·삭제 확인 UI
 │       │       ├── AudioUiSupport.kt             # 음원 UI 상태, 입력 검증, 시간/요약 포매터, 오류 메시지 매핑
 │       │       ├── BellViewModel.kt              # 종소리·음원 라이브러리·스테이징 가져오기·미리 듣기·권한 복구 상태 관리
@@ -106,7 +115,10 @@
 │       │       ├── AudioFileStore.kt             # 내부 파일 저장소(files/audio_assets/) 스트리밍 복사·승격·롤백·정리
 │       │       ├── AudioMetadataProbe.kt         # MediaMetadataRetriever·MediaExtractor·MediaPlayer 오디오 검증기
 │       │       ├── AudioAssetRepository.kt       # 음원 가져오기(즉시/스테이징)·편집·트랜잭션 삭제·가용성 검사
-│       │       ├── BellDatabase.kt               # Room 데이터베이스(v3) 및 마이그레이션(1→2, 2→3)
+│       │       ├── BellDatabase.kt               # Room 데이터베이스(v4) 및 마이그레이션(1→2, 2→3, 3→4)
+│       │       ├── BellFolder.kt                 # 폴더·소속 엔티티 및 목록 모델
+│       │       ├── BellFolderDao.kt              # 폴더·소속 Room 쿼리 및 이동 트랜잭션
+│       │       ├── BellFolderRepository.kt       # 폴더 이름 검증 및 소속 조회
 │       │       ├── BellRepository.kt             # 알람 예약·소비·실패 처리 및 상태 복구(reconcile)
 │       │       ├── BellScheduler.kt              # AlarmManager.setAlarmClock 예약/취소 및 다음 시각 계산
 │       │       ├── ExactAlarmAccess.kt           # Android 버전별 정확한 알람 권한 정책 및 설정 인텐트 생성

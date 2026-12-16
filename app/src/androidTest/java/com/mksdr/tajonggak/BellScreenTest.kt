@@ -1,14 +1,19 @@
 package com.mksdr.tajonggak
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -36,6 +41,140 @@ class BellScreenTest {
         val minute: Int,
         val days: Set<DayOfWeek>
     )
+
+    @Test
+    fun foldersCanBeManagedAndMovedBellsRemainVisibleInTheAppropriateLists() {
+        val morning = BellItem(1L, "아침 벨", 8, 0, emptySet(), isEnabled = true)
+        val evening = BellItem(2L, "저녁 벨", 18, 0, emptySet(), isEnabled = false)
+        var contents by mutableStateOf(BellFolderContents(emptyList(), emptyMap()))
+        var nextFolderId = 1L
+        val restorer = StateRestorationTester(compose)
+        restorer.setContent {
+            타종각Theme {
+                BellScreen(
+                    bells = listOf(morning, evening),
+                    audioAssets = emptyList(),
+                    unavailableAudioAssets = emptyMap(),
+                    audioUiState = AudioUiState(),
+                    previewUiState = AudioPreviewUiState(),
+                    needsAccess = false,
+                    onAdd = { _, _, _, _, _, _ -> },
+                    onUpdate = { _, _, _, _, _, _, _ -> },
+                    onToggle = { _, _ -> },
+                    onDelete = {},
+                    onSettings = {},
+                    onDismiss = {},
+                    onImportAudio = {},
+                    onCancelImportAudio = {},
+                    onEditAudio = {},
+                    onSaveAudioEditor = { _, _, _ -> },
+                    onCancelAudioEditor = {},
+                    onDeleteAudio = {},
+                    onPreviewAudio = {},
+                    onPreviewEditorClip = { _, _ -> },
+                    onStopPreview = {},
+                    onDismissAudioError = {},
+                    onConsumeBellAudioSelection = {},
+                    onConsumeDeletedAudioAsset = {},
+                    folderContents = contents,
+                    folderActions = BellFolderActions(
+                        onCreate = { name ->
+                            contents = contents.copy(folders = contents.folders + BellFolder(nextFolderId++, name))
+                        },
+                        onRename = { id, name ->
+                            contents = contents.copy(
+                                folders = contents.folders.map { if (it.id == id) it.copy(name = name) else it }
+                            )
+                        },
+                        onDelete = { id ->
+                            contents = contents.copy(
+                                folders = contents.folders.filterNot { it.id == id },
+                                folderByBellId = contents.folderByBellId.filterValues { it != id }
+                            )
+                        },
+                        onMove = { bellId, folderId ->
+                            val memberships = contents.folderByBellId
+                            contents = contents.copy(
+                                folderByBellId = if (folderId == null) memberships - bellId
+                                else memberships + (bellId to folderId)
+                            )
+                        },
+                        onDismissError = {}
+                    )
+                )
+            }
+        }
+
+        compose.onNodeWithText("아침 벨").assertIsDisplayed()
+        compose.onNodeWithText("폴더").performClick()
+        createFolder("학교")
+        createFolder("집")
+        compose.onNodeWithText("폴더 만들기").performClick()
+        compose.onNode(hasSetTextAction()).performTextReplacement(" 학교 ")
+        compose.onNodeWithText(DUPLICATE_BELL_FOLDER_NAME_MESSAGE).assertIsDisplayed()
+        compose.onNodeWithText("저장").assertIsNotEnabled()
+        compose.onNode(hasSetTextAction()).performTextReplacement(UNCLASSIFIED_BELLS_LABEL)
+        compose.onNodeWithText("저장").assertIsNotEnabled()
+        compose.onNodeWithText("취소").performClick()
+
+        compose.onNodeWithContentDescription("학교 이름 변경").performClick()
+        compose.onNodeWithText("저장").assertIsEnabled()
+        compose.onNode(hasSetTextAction()).performTextReplacement("집")
+        compose.onNodeWithText(DUPLICATE_BELL_FOLDER_NAME_MESSAGE).assertIsDisplayed()
+        compose.onNodeWithText("저장").assertIsNotEnabled()
+        compose.onNode(hasSetTextAction()).performTextReplacement("시간표")
+        compose.onNodeWithText("저장").performClick()
+        compose.onNodeWithText("뒤로").performClick()
+
+        moveMorningBell("시간표")
+        compose.onNodeWithText("아침 벨").assertIsDisplayed()
+        compose.onNodeWithText("폴더").performClick()
+        compose.onNodeWithText("시간표").performClick()
+        compose.onNodeWithText("아침 벨").assertIsDisplayed()
+        compose.onNodeWithText("저녁 벨").assertDoesNotExist()
+        restorer.emulateSavedInstanceStateRestore()
+        compose.onNodeWithText("아침 벨").assertIsDisplayed()
+        compose.onNodeWithText("저녁 벨").assertDoesNotExist()
+
+        moveMorningBell("집")
+        compose.onNodeWithText("아침 벨").assertDoesNotExist()
+        compose.onNodeWithText("이 폴더에 종소리가 없습니다").assertIsDisplayed()
+        compose.onNodeWithContentDescription("종소리 추가").assertDoesNotExist()
+        compose.onNodeWithText("뒤로").performClick()
+        compose.onNodeWithText("집").performClick()
+        moveMorningBell(UNCLASSIFIED_BELLS_LABEL)
+        compose.onNodeWithText("아침 벨").assertDoesNotExist()
+        compose.onNodeWithText("뒤로").performClick()
+        compose.onNodeWithText(UNCLASSIFIED_BELLS_LABEL).performClick()
+        moveMorningBell("집")
+        compose.onNodeWithText("뒤로").performClick()
+
+        compose.onNodeWithContentDescription("집 폴더 삭제").performClick()
+        compose.onNodeWithText("‘집’ 폴더의 종소리는 미분류로 이동합니다.").assertIsDisplayed()
+        compose.onNode(hasText("폴더 삭제") and hasClickAction() and hasAnyAncestor(isDialog())).performClick()
+        compose.onNodeWithText("집").assertDoesNotExist()
+        compose.onNodeWithText(UNCLASSIFIED_BELLS_LABEL).performClick()
+        compose.onNodeWithText("아침 벨").assertIsDisplayed()
+        compose.onNodeWithText("저녁 벨").assertIsDisplayed()
+
+        moveMorningBell("시간표")
+        compose.onNodeWithContentDescription("저녁 벨 폴더로 이동").performScrollTo().performClick()
+        compose.onNode(hasText("시간표") and hasAnyAncestor(isDialog())).performClick()
+        compose.onNodeWithText("등록된 종소리가 없습니다").assertIsDisplayed()
+        compose.onNodeWithContentDescription("종소리 추가").assertIsDisplayed()
+    }
+
+    private fun createFolder(name: String) {
+        compose.onNodeWithText("폴더 만들기").performClick()
+        compose.onNodeWithText("저장").assertIsNotEnabled()
+        compose.onNode(hasSetTextAction()).performTextReplacement(name)
+        compose.onNodeWithText("저장").performClick()
+    }
+
+    private fun moveMorningBell(folderName: String) {
+        compose.onNodeWithContentDescription("아침 벨 폴더로 이동").performScrollTo().performClick()
+        compose.onNode(hasText(folderName) and hasAnyAncestor(isDialog())).performClick()
+    }
 
     @Test
     fun editDialogPrepopulatesFieldsAndSubmitsUpdatedBell() {
