@@ -113,7 +113,7 @@ class BellRepositoryTest {
         assertTrue(folders.create("집"))
         assertTrue(folders.rename(school.id, " 학교 "))
         val failedRename = runCatching { folders.rename(school.id, " 집 ") }
-        assertTrue(failedRename.exceptionOrNull() is SQLiteConstraintException)
+        assertEquals(SQLiteConstraintException::class.java, failedRename.exceptionOrNull()?.javaClass)
         assertEquals(setOf("학교", "집"), folders.contents.first().folders.map { it.name }.toSet())
     }
 
