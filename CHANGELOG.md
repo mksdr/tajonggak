@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/mksdr/tajonggak/compare/v0.1.0...v0.2.0) (2026-12-16)
+
+
+### Features
+
+* **bell:** 종소리 폴더 관리와 탐색 추가 ([#15](https://github.com/mksdr/tajonggak/issues/15)) ([1121868](https://github.com/mksdr/tajonggak/commit/1121868036477bc6c9e8bfda11298e98ac57531e))
+
 ## 0.1.0 (2026-12-15)
 
 
